@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 
 @pytest.fixture
 def kdbx(monkeypatch, tmp_path):
-    """Empty KeePass database."""
+    """Empty KeePass database, with .mcp.json redirected to tmp_path."""
     import scripts.keepass as keepass
 
     from app.data import _cache, credentials_data
@@ -19,6 +20,9 @@ def kdbx(monkeypatch, tmp_path):
     for mod in (keepass, credentials_data):
         monkeypatch.setattr(mod, "KEEPASS_DIR", db.parent)
         monkeypatch.setattr(mod, "DB_PATH", db)
+    mcp = tmp_path / ".mcp.json"
+    mcp.write_text(json.dumps({"mcpServers": {"github": {"headers": {}}}}))
+    monkeypatch.setattr(data, "MCP_JSON_PATH", mcp)
     _cache._cache_clear_all()
     assert credentials_data.init_db()[0] == "ok"
     yield data
@@ -86,3 +90,10 @@ def test_replace_form(client, kdbx, gh):
     assert "New Personal Access Token" in client.post("/app/credentials/gh-show").text
     assert "New Personal Access Token" not in _save(client, "hubot", "t2").text
     assert kdbx.stored_username() == "hubot"
+
+
+def test_save_updates_mcp_json(client, kdbx, gh):
+    _save(client)
+    data = json.loads(kdbx.MCP_JSON_PATH.read_text())
+    headers = data["mcpServers"]["github"]["headers"]
+    assert headers["Authorization"] == "Bearer ghp_secret"
