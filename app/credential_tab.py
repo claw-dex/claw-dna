@@ -2,7 +2,7 @@
 
 Panels: metrics (entries / groups), search, per-entry expanders (username,
 URL, group, notes, masked password with Show/Hide, Edit, Delete with
-confirmation), SSH key install/replace, Replace Database (.kdbx upload →
+confirmation), SSH key install/replace, GitHub token, Replace Database (.kdbx upload →
 validate → type "confirm"), Add Credential.
 
 All KeePass / ~/.ssh / .kdbx I/O lives in ``app.data.credentials_data``.
@@ -25,6 +25,9 @@ Routes (slug "credentials"):
     POST /credentials/add            → add entry
     POST /credentials/ssh-show       → show SSH replace form
     POST /credentials/ssh-save       → write ~/.ssh/id_ed25519 (0400)
+    POST /credentials/gh-show        → show GitHub token replace form
+    POST /credentials/gh-test        → run `gh auth status`
+    POST /credentials/gh-save        → save GitHub token + log in gh
     POST /credentials/kdbx-validate  → validate uploaded .kdbx
     POST /credentials/kdbx-replace   → replace database (backup → .kdbx.bak)
 """
@@ -34,6 +37,7 @@ from __future__ import annotations
 import json
 
 from fasthtml.common import (
+    B,
     Code,
     Details,
     Div,
@@ -49,6 +53,7 @@ from fasthtml.common import (
 
 from app import ui
 from app.data import credentials_data as creds
+from app.data import github_data
 from app.data.credentials_data import DB_PATH, NEW_GROUP, NONE_GROUP, SSH_KEY_PATH
 
 _NO_STORE = {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}
@@ -265,6 +270,53 @@ def _ssh_section(sess, notice=None):
     return ui.card(*out, title="🗝 SSH Key", subtitle=f"`{SSH_KEY_PATH}` (mode 0400)")
 
 
+# ── GitHub CLI ────────────────────────────────────────────────────────────
+def _gh_form(username="", pat_label="Personal Access Token (PAT)"):
+    return Form(
+        ui.text_input("GitHub Username", "username", value=username),
+        ui.text_input(pat_label, "token", type="password", autocomplete="off"),
+        ui.submit("Save & Login", kind="primary"),
+        **_post("credentials/gh-save", "#cred-gh"),
+        cls="ui-form",
+    )
+
+
+def _gh_section(sess, notice=None):
+    out = []
+    username = github_data.stored_username()
+    if username is not None:
+        out.append(ui.success(Span("GitHub token stored for ", B(username), ".")))
+        out.append(
+            ui.toolbar(
+                ui.btn(
+                    "Test gh auth",
+                    cls="sm",
+                    **_post("credentials/gh-test", "#cred-gh"),
+                ),
+                ui.btn(
+                    "Replace Token",
+                    cls="sm",
+                    **_post("credentials/gh-show", "#cred-gh"),
+                ),
+            )
+        )
+        if ui.state(sess).get("cred_gh_replace"):
+            out.append(_gh_form(username, "New Personal Access Token (PAT)"))
+    else:
+        out.append(
+            ui.caption(
+                "Paste a GitHub Personal Access Token to save it to KeePass and "
+                "authenticate the `gh` CLI. Create one at **GitHub → Settings → "
+                "Developer settings → Personal access tokens** (scopes: `repo`, "
+                "`read:org`, `workflow`)."
+            )
+        )
+        out.append(_gh_form())
+    if notice is not None:
+        out.append(notice)
+    return ui.card(*out, title="🐙 GitHub CLI (gh)")
+
+
 # ── Replace database ──────────────────────────────────────────────────────
 def _kdbx_upload_form(notice=None):
     return Div(
@@ -359,6 +411,7 @@ def render(req, sess):
             ),
         ),
         ("SSH Keys", lambda: Div(_ssh_section(sess), id="cred-ssh")),
+        ("GitHub CLI", lambda: Div(_gh_section(sess), id="cred-gh")),
         (
             "Replace Database",
             lambda: ui.card(
@@ -567,6 +620,30 @@ def register(rt):
         msg = "SSH key replaced." if mode == "replace" else "SSH key saved."
         ui.toast(sess, msg, "success")
         return _ssh_section(sess)
+
+    @rt("/credentials/gh-show", methods=["post"])
+    def cred_gh_show(req, sess):
+        ui.state(sess)["cred_gh_replace"] = True
+        return _gh_section(sess)
+
+    @rt("/credentials/gh-test", methods=["post"])
+    def cred_gh_test(req, sess):
+        ok, output = github_data.auth_status()
+        body = Span(output, style="white-space:pre-wrap")
+        return _gh_section(sess, ui.success(body) if ok else ui.error(body))
+
+    @rt("/credentials/gh-save", methods=["post"])
+    def cred_gh_save(req, sess, username: str = "", token: str = ""):
+        username, token = username.strip(), token.strip()
+        if not username or not token:
+            return _gh_section(sess, ui.error("Username and PAT are required."))
+        saved, messages = github_data.save_token(username, token)
+        if not saved:
+            return _gh_section(sess, ui.error(messages[0][1]))
+        ui.state(sess).pop("cred_gh_replace", None)
+        for kind, msg in messages:
+            ui.toast(sess, msg, kind)
+        return _retarget_tab(render(req, sess))
 
     @rt("/credentials/kdbx-validate", methods=["post"])
     async def cred_kdbx_validate(req, sess):
