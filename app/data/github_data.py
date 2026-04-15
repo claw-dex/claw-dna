@@ -1,18 +1,22 @@
 """Data helpers for the GitHub CLI card on the Credentials tab.
 
 The token is stored in KeePass (entry ``GITHUB_TOKEN_1``) and used to log in the
-``gh`` CLI. It is never returned to the caller.
+``gh`` CLI. It is also written to .mcp.json for the GitHub MCP server. It is never returned to the caller.
 """
 
 from __future__ import annotations
 
+import json
 import subprocess
+from pathlib import Path
 
 from app.data import credentials_data as creds
 from app.data._cache import _cache_clear_all
+from app.shared import AGENT_DIR
 
 GH_KEEPASS_TITLE = "GITHUB_TOKEN_1"
 GH_KEEPASS_GROUP = "API Keys"
+MCP_JSON_PATH = Path(AGENT_DIR) / ".mcp.json"
 
 
 def stored_username() -> str | None:
@@ -63,8 +67,19 @@ def _login(token: str) -> tuple[str, str]:
     return "error", f"Token saved but gh login failed: {res.stderr.strip()}"
 
 
+def _write_mcp_token(token: str) -> bool:
+    """Write the token into .mcp.json, replacing any existing Authorization value."""
+    try:
+        data = json.loads(MCP_JSON_PATH.read_text())
+        data["mcpServers"]["github"]["headers"]["Authorization"] = f"Bearer {token}"
+        MCP_JSON_PATH.write_text(json.dumps(data, indent=2) + "\n")
+        return True
+    except Exception:
+        return False
+
+
 def save_token(username: str, token: str) -> tuple[bool, list[tuple[str, str]]]:
-    """Store the token in KeePass, then log in the gh CLI.
+    """Store the token in KeePass and .mcp.json, then log in the gh CLI.
 
     Returns (saved, [(toast type, message), ...]).
     """
@@ -77,4 +92,8 @@ def save_token(username: str, token: str) -> tuple[bool, list[tuple[str, str]]]:
         _cache_clear_all()
     if not saved:
         return False, [("error", "Failed to save token to KeePass.")]
-    return True, [_login(token)]
+    messages = []
+    if not _write_mcp_token(token):
+        messages.append(("warning", "Token saved, but failed to update .mcp.json."))
+    messages.append(_login(token))
+    return True, messages
