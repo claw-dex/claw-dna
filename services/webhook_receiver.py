@@ -41,6 +41,8 @@ from urllib.parse import urlparse, parse_qs
 
 from shared import surface_error, write_to_inbox
 
+from webhook.clickup_task_handler import ClickUpTaskHandler
+
 # --- Paths ---
 BASE = Path("/agent")
 LOG_DIR = BASE / "memory" / "logs"
@@ -105,7 +107,9 @@ def _setup_logging():
 # paths fall through to the default inbox-writing behavior.
 # Add new handlers as a one-line import + append.
 
-HANDLERS: list = []
+HANDLERS: list = [
+    ClickUpTaskHandler(),
+]
 # Requests run in threads, but sub-handlers run one at a time so they may keep
 # plain in-memory state.
 _HANDLER_LOCK = threading.Lock()
