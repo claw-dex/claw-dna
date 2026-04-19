@@ -1,22 +1,24 @@
 """Data helpers for the GitHub CLI card on the Credentials tab.
 
 The token is stored in KeePass (entry ``GITHUB_TOKEN_1``) and used to log in the
-``gh`` CLI. It is also written to .mcp.json for the GitHub MCP server. It is never returned to the caller.
+``gh`` CLI. It is also written to ``~/.claude/settings.json`` as ``GITHUB_TOKEN``
+for the GitHub MCP server. It is never returned to the caller.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 from app.data import credentials_data as creds
 from app.data._cache import _cache_clear_all
-from app.shared import AGENT_DIR
 
 GH_KEEPASS_TITLE = "GITHUB_TOKEN_1"
 GH_KEEPASS_GROUP = "API Keys"
-MCP_JSON_PATH = Path(AGENT_DIR) / ".mcp.json"
+GH_ENV_VAR = "GITHUB_TOKEN"
+CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 
 
 def stored_username() -> str | None:
@@ -67,19 +69,31 @@ def _login(token: str) -> tuple[str, str]:
     return "error", f"Token saved but gh login failed: {res.stderr.strip()}"
 
 
-def _write_mcp_token(token: str) -> bool:
-    """Write the token into .mcp.json, replacing any existing Authorization value."""
+def _write_settings_env(name: str, value: str) -> tuple[bool, str]:
+    """Set ``env[name]`` in ~/.claude/settings.json, keeping all other keys.
+
+    Returns (ok, error). A file that is not valid JSON is left untouched.
+    """
+    tmp_path = CLAUDE_SETTINGS_PATH.with_suffix(".json.tmp")
     try:
-        data = json.loads(MCP_JSON_PATH.read_text())
-        data["mcpServers"]["github"]["headers"]["Authorization"] = f"Bearer {token}"
-        MCP_JSON_PATH.write_text(json.dumps(data, indent=2) + "\n")
-        return True
-    except Exception:
-        return False
+        CLAUDE_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if CLAUDE_SETTINGS_PATH.exists():
+            raw = CLAUDE_SETTINGS_PATH.read_text()
+            data = json.loads(raw) if raw.strip() else {}
+        data.setdefault("env", {})[name] = value
+        # The file holds a secret: readable by the owner only.
+        tmp_path.unlink(missing_ok=True)
+        tmp_path.touch(mode=0o600)
+        tmp_path.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp_path, CLAUDE_SETTINGS_PATH)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
 
 
 def save_token(username: str, token: str) -> tuple[bool, list[tuple[str, str]]]:
-    """Store the token in KeePass and .mcp.json, then log in the gh CLI.
+    """Store the token in KeePass and Claude settings, then log in the gh CLI.
 
     Returns (saved, [(toast type, message), ...]).
     """
@@ -93,7 +107,13 @@ def save_token(username: str, token: str) -> tuple[bool, list[tuple[str, str]]]:
     if not saved:
         return False, [("error", "Failed to save token to KeePass.")]
     messages = []
-    if not _write_mcp_token(token):
-        messages.append(("warning", "Token saved, but failed to update .mcp.json."))
+    ok, err = _write_settings_env(GH_ENV_VAR, token)
+    if not ok:
+        messages.append(
+            (
+                "warning",
+                f"Token saved, but failed to update ~/.claude/settings.json: {err}",
+            )
+        )
     messages.append(_login(token))
     return True, messages
