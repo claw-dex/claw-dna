@@ -41,6 +41,14 @@ from urllib.parse import urlparse, parse_qs
 
 from shared import surface_error, write_to_inbox
 
+from webhook.github_pull_request_handler import GithubPullRequestHandler
+from webhook.github_pull_request_review_comment_handler import (
+    GithubPullRequestReviewCommentHandler,
+)
+from webhook.github_pull_request_review_thread_handler import (
+    GithubPullRequestReviewThreadHandler,
+)
+
 # --- Paths ---
 BASE = Path("/agent")
 LOG_DIR = BASE / "memory" / "logs"
@@ -105,23 +113,39 @@ def _setup_logging():
 # paths fall through to the default inbox-writing behavior.
 # Add new handlers as a one-line import + append.
 
-HANDLERS: list = []
+HANDLERS: list = [
+    GithubPullRequestHandler(),
+    GithubPullRequestReviewCommentHandler(),
+    GithubPullRequestReviewThreadHandler(),
+]
 # Requests run in threads, but sub-handlers run one at a time so they may keep
 # plain in-memory state.
 _HANDLER_LOCK = threading.Lock()
 
 
 def _find_handler(path: str):
-    """Return the first registered handler whose path_prefix matches, or None.
+    """Return the first registered handler that claims ``path``, or None.
 
-    A prefix matches when the URL path equals it exactly or starts with
-    ``prefix + "/"`` (so "/foo" does not accidentally match "/foobar").
+    Selection is two-stage so multiple handlers can share a single
+    ``path_prefix`` (e.g. several GitHub event handlers all under
+    ``/github``):
+
+    1. The handler's ``path_prefix`` must match — exact equality, or
+       the URL starts with ``prefix + "/"`` (so "/foo" does not
+       accidentally match "/foobar").
+    2. If the handler defines an optional ``matches(path) -> bool``
+       method, it must also return True. This lets handlers sharing a
+       prefix disambiguate by full URL. Handlers without ``matches``
+       continue to work by prefix alone (existing behaviour).
     """
     for h in HANDLERS:
         prefix = getattr(h, "path_prefix", None)
         if not prefix:
             continue
-        if path == prefix or path.startswith(prefix + "/"):
+        if not (path == prefix or path.startswith(prefix + "/")):
+            continue
+        matches = getattr(h, "matches", None)
+        if matches is None or matches(path):
             return h
     return None
 

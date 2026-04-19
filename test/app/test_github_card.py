@@ -10,7 +10,7 @@ import pytest
 
 @pytest.fixture
 def kdbx(monkeypatch, tmp_path):
-    """Empty KeePass database, with .mcp.json redirected to tmp_path."""
+    """Empty KeePass database, with settings.json redirected to tmp_path."""
     import scripts.keepass as keepass
 
     from app.data import _cache, credentials_data
@@ -20,9 +20,7 @@ def kdbx(monkeypatch, tmp_path):
     for mod in (keepass, credentials_data):
         monkeypatch.setattr(mod, "KEEPASS_DIR", db.parent)
         monkeypatch.setattr(mod, "DB_PATH", db)
-    mcp = tmp_path / ".mcp.json"
-    mcp.write_text(json.dumps({"mcpServers": {"github": {"headers": {}}}}))
-    monkeypatch.setattr(data, "MCP_JSON_PATH", mcp)
+    monkeypatch.setattr(data, "CLAUDE_SETTINGS_PATH", tmp_path / "settings.json")
     _cache._cache_clear_all()
     assert credentials_data.init_db()[0] == "ok"
     yield data
@@ -92,8 +90,19 @@ def test_replace_form(client, kdbx, gh):
     assert kdbx.stored_username() == "hubot"
 
 
-def test_save_updates_mcp_json(client, kdbx, gh):
+def test_save_updates_claude_settings(client, kdbx, gh):
+    path = kdbx.CLAUDE_SETTINGS_PATH
+    path.write_text(json.dumps({"model": "x", "env": {"A": "1"}}))
     _save(client)
-    data = json.loads(kdbx.MCP_JSON_PATH.read_text())
-    headers = data["mcpServers"]["github"]["headers"]
-    assert headers["Authorization"] == "Bearer ghp_secret"
+    assert json.loads(path.read_text()) == {
+        "model": "x",
+        "env": {"A": "1", "GITHUB_TOKEN": "ghp_secret"},
+    }
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_invalid_claude_settings_left_untouched(client, kdbx, gh):
+    path = kdbx.CLAUDE_SETTINGS_PATH
+    path.write_text("{broken")
+    assert "failed to update ~/.claude/settings.json" in _save(client).text
+    assert path.read_text() == "{broken"
