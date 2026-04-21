@@ -2,7 +2,7 @@
 
 Panels: metrics (entries / groups), search, per-entry expanders (username,
 URL, group, notes, masked password with Show/Hide, Edit, Delete with
-confirmation), SSH key install/replace, Replace Database (.kdbx upload →
+confirmation), SSH key install/replace, PostHog API key, Replace Database (.kdbx upload →
 validate → type "confirm"), Add Credential.
 
 All KeePass / ~/.ssh / .kdbx I/O lives in ``app.data.credentials_data``.
@@ -25,6 +25,8 @@ Routes (slug "credentials"):
     POST /credentials/add            → add entry
     POST /credentials/ssh-show       → show SSH replace form
     POST /credentials/ssh-save       → write ~/.ssh/id_ed25519 (0400)
+    POST /credentials/posthog-show   → show PostHog key replace form
+    POST /credentials/posthog-save   → save PostHog key
     POST /credentials/kdbx-validate  → validate uploaded .kdbx
     POST /credentials/kdbx-replace   → replace database (backup → .kdbx.bak)
 """
@@ -34,6 +36,7 @@ from __future__ import annotations
 import json
 
 from fasthtml.common import (
+    B,
     Code,
     Details,
     Div,
@@ -49,6 +52,7 @@ from fasthtml.common import (
 
 from app import ui
 from app.data import credentials_data as creds
+from app.data import posthog_data
 from app.data.credentials_data import DB_PATH, NEW_GROUP, NONE_GROUP, SSH_KEY_PATH
 
 _NO_STORE = {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}
@@ -265,6 +269,45 @@ def _ssh_section(sess, notice=None):
     return ui.card(*out, title="🗝 SSH Key", subtitle=f"`{SSH_KEY_PATH}` (mode 0400)")
 
 
+# ── PostHog API key ───────────────────────────────────────────────────────
+def _ph_form(label="", key_label="Personal API key"):
+    return Form(
+        ui.text_input("Label / account", "label", value=label),
+        ui.text_input(key_label, "key", type="password", autocomplete="off"),
+        ui.submit("Save", kind="primary"),
+        **_post("credentials/posthog-save", "#cred-posthog"),
+        cls="ui-form",
+    )
+
+
+def _ph_section(sess, notice=None):
+    out = []
+    label = posthog_data.stored_label()
+    if label is not None:
+        out.append(ui.success(Span("PostHog API key stored for ", B(label), ".")))
+        out.append(
+            ui.btn(
+                "Replace Key",
+                cls="sm",
+                **_post("credentials/posthog-show", "#cred-posthog"),
+            )
+        )
+        if ui.state(sess).get("cred_ph_replace"):
+            out.append(_ph_form(label, "New API key"))
+    else:
+        out.append(
+            ui.caption(
+                "Paste a PostHog Personal API key. It will be saved to KeePass and "
+                "written to `~/.claude/settings.json` so the `posthog` MCP server "
+                "picks it up on the next Claude Code session."
+            )
+        )
+        out.append(_ph_form())
+    if notice is not None:
+        out.append(notice)
+    return ui.card(*out, title="🦔 PostHog API key")
+
+
 # ── Replace database ──────────────────────────────────────────────────────
 def _kdbx_upload_form(notice=None):
     return Div(
@@ -359,6 +402,7 @@ def render(req, sess):
             ),
         ),
         ("SSH Keys", lambda: Div(_ssh_section(sess), id="cred-ssh")),
+        ("PostHog API key", lambda: Div(_ph_section(sess), id="cred-posthog")),
         (
             "Replace Database",
             lambda: ui.card(
@@ -567,6 +611,23 @@ def register(rt):
         msg = "SSH key replaced." if mode == "replace" else "SSH key saved."
         ui.toast(sess, msg, "success")
         return _ssh_section(sess)
+
+    @rt("/credentials/posthog-show", methods=["post"])
+    def cred_ph_show(req, sess):
+        ui.state(sess)["cred_ph_replace"] = True
+        return _ph_section(sess)
+
+    @rt("/credentials/posthog-save", methods=["post"])
+    def cred_ph_save(req, sess, label: str = "", key: str = ""):
+        label, key = label.strip(), key.strip()
+        if not label or not key:
+            return _ph_section(sess, ui.error("Label and API key are required."))
+        saved, (kind, msg) = posthog_data.save_key(label, key)
+        if not saved:
+            return _ph_section(sess, ui.error(msg))
+        ui.state(sess).pop("cred_ph_replace", None)
+        ui.toast(sess, msg, kind)
+        return _retarget_tab(render(req, sess))
 
     @rt("/credentials/kdbx-validate", methods=["post"])
     async def cred_kdbx_validate(req, sess):
