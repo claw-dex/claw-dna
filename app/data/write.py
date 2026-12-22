@@ -46,7 +46,7 @@ def queue_to_inbox(content, cmd_type, timestamp, priority=3):
     """Append a command to inbox.json and write an audit-log line.
 
     Uses AtomicJSON for exclusive file locking to prevent race conditions
-    when both the Streamlit UI and a heartbeat cycle access inbox.json.
+    when both the portal and a heartbeat cycle access inbox.json.
     Priority: 1 (highest) to 5 (lowest), default 3.
     """
     inbox_path = f"{MESSAGES_DIR}/inbox.json"
@@ -72,6 +72,11 @@ def queue_to_inbox(content, cmd_type, timestamp, priority=3):
         }
     )
     _cache_clear_all()
+
+
+# Backstop only: callers parse this output as JSON (100 emails, one long email
+# body), so it must not be cut in normal use. The System tab shows less.
+RUN_SCRIPT_STDOUT_CAP = 2_000_000
 
 
 def run_script(script_name, args=None):
@@ -110,7 +115,7 @@ def run_script(script_name, args=None):
             "ok": True,
             "script": script_name,
             "exit_code": result.returncode,
-            "stdout": result.stdout[:20000],
+            "stdout": result.stdout[:RUN_SCRIPT_STDOUT_CAP],
             "stderr": result.stderr[:5000],
         }
     except subprocess.TimeoutExpired:

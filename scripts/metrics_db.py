@@ -7,7 +7,7 @@ Overview metrics once, and stores both the raw rows and the pre-computed metric
 tables in /agent/memory/metrics.duckdb.
 
 The portal (app/data/metrics.py) only ever runs `SELECT * FROM metric_*` against
-this file — no metric is ever computed during a Streamlit render.
+this file — no metric is ever computed during a portal render.
 
 Concurrency
 -----------
@@ -1418,8 +1418,9 @@ def _sys_snapshot_rows(snapshots: list) -> list:
     for s in snapshots:
         if not isinstance(s, dict):
             continue
-        api = _as_dict(s.get("api")).get("_stcore_health")
-        api = _as_dict(api)
+        probes = _as_dict(s.get("api"))
+        # "_stcore_health" is the key in snapshots taken before the FastHTML portal.
+        api = _as_dict(probes.get("healthz") or probes.get("_stcore_health"))
         sysinfo = _as_dict(s.get("sys"))
         rows.append(
             (
@@ -1919,7 +1920,7 @@ def refresh(force: bool = False) -> bool:
             return False
 
     # The tmp name is unique per build: the metrics_daemon poll, the cycle_close
-    # dispatch, and two Streamlit threads doing a cold-start build can all
+    # dispatch, and two portal threads doing a cold-start build can all
     # overlap, and builders sharing one tmp path would corrupt each other's
     # file. Each builds its own, then swaps; the last swap wins and every
     # candidate is complete.

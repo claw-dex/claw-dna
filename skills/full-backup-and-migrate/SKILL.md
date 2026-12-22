@@ -39,13 +39,13 @@ If unsure which side you are on, check whether `/agent/backup/agent_full_backup_
 | `/agent/messages/` | inbox/outbox queues and history |
 | `/agent/web/` | Static files |
 | `/agent/workspace/` | Working files and cached data |
-| `/agent/app/` | Streamlit portal modules |
+| `/agent/app/` | Web portal modules (FastHTML) |
 | `/agent/prompts/` | Prompt templates |
 | `/agent/scripts/` | Automation scripts |
 | `/agent/skills/` | Skill definitions |
 | `/agent/services/` | Background service files |
 | `/agent/test/` | Test cases — packaged as `test.zip`. Restored with **prefer-current** semantics: existing test files on the target are kept; only new tests from the backup are seeded. |
-| `/agent/` root files (selective) | `server.py`, `AGENTS.md`, `pyproject.toml`, `uv.lock`, `.streamlit/` — packaged as `root_files.zip`. Forbidden-to-modify root files (constitution.md, system.md, agent.sh, heartbeat.sh, bootstrap.sh, Caddyfile, app/commands_tab.py, scripts/app_check.py) are omitted; they come back from bootstrap. |
+| `/agent/` root files (selective) | `server.py`, `AGENTS.md`, `pyproject.toml`, `uv.lock` — packaged as `root_files.zip`. Forbidden-to-modify root files (constitution.md, system.md, agent.sh, heartbeat.sh, bootstrap.sh, Caddyfile, app/commands_tab.py, scripts/app_check.py) are omitted; they come back from bootstrap. |
 | `/home/agent/` (selective) | `.keepass/`, `.ssh/`, `.config/`, `.claude/` (excluding the `-agent` workspace), and root dotfiles |
 | `git.zip` (optional) | Git history bundle of `/agent/.git` — used in Phase 4a to apply only the delta for files that already exist in the target repo. Absent if `git bundle` failed. |
 | `git_head.txt` (optional) | Plain-text file containing `git rev-parse HEAD` from the source agent at backup time. Used in Phase 4b to determine ancestry (target ahead / backup ahead / diverged) when `git.zip` is absent, preventing git-tracked files from being silently regressed to an older backup version. |
@@ -152,7 +152,7 @@ The script runs these phases (mirrors the previous doc):
 |-------|--------------|------------------|
 | 0 | Stops services from `/agent/memory/services.json` | — |
 | 1 | Unzips outer + inner zips into `/tmp/<restore_name>/` | — |
-| 2 | Full-override copy of `memory/`, `messages/`, `workspace/`, `web/`, `home/agent/`, plus per-file restore of repo-root files (`server.py`, `AGENTS.md`, `pyproject.toml`, `uv.lock`, `.streamlit/`). Then deletes any `*.session` files under `/agent/memory/` and `/agent/messages/` — sessions are bound to the source environment (PIDs, tokens, sockets) and would attach to dead state if reused; removal forces a clean re-init in the target. | — |
+| 2 | Full-override copy of `memory/`, `messages/`, `workspace/`, `web/`, `home/agent/`, plus per-file restore of repo-root files (`server.py`, `AGENTS.md`, `pyproject.toml`, `uv.lock`). Then deletes any `*.session` files under `/agent/memory/` and `/agent/messages/` — sessions are bound to the source environment (PIDs, tokens, sockets) and would attach to dead state if reused; removal forces a clean re-init in the target. | — |
 | 2b | `cd /agent && uv sync` (always — the venv is not in the backup, so it must be reconciled to the restored `pyproject.toml`/`uv.lock` before services restart) | — |
 | 3 | Selective copy of `app/`, `prompts/`, `scripts/`, `skills/`, `services/` (skips files that already exist on target); skipped paths logged to `/tmp/<restore_name>_skipped.txt` | — |
 | 3b | **Prefer-current** copy of `test/`: existing test files are silently kept (so Phase 4a never patches them either); only new test files from the backup are seeded. Protects core test cases from being regressed by an older backup. | — |

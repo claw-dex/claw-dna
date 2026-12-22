@@ -212,19 +212,27 @@ if [ $TAIL_ONLY -eq 0 ]; then
   done < <(find /agent/memory /agent/messages -type f -name "*.session" -print0 2>/dev/null)
   echo "  Cleared $SESSION_CLEARED .session file(s)."
 
+  # Backups from before the FastHTML portal. Their portal code cannot run here.
+  LEGACY_PORTAL=0
+  if grep -q '"streamlit"' "$RESTORE_DIR/agent/pyproject.toml" 2>/dev/null; then
+    LEGACY_PORTAL=1
+  fi
+
   # Repo-root agent-modifiable files (per-file guards — older backups omit some).
-  if [ -f "$RESTORE_DIR/root_files.zip" ] || [ -e "$RESTORE_DIR/agent/server.py" ] \
-     || [ -d "$RESTORE_DIR/agent/.streamlit" ]; then
-    for p in server.py AGENTS.md pyproject.toml uv.lock; do
+  if [ -f "$RESTORE_DIR/root_files.zip" ] || [ -e "$RESTORE_DIR/agent/server.py" ]; then
+    ROOT_RESTORE=(server.py AGENTS.md pyproject.toml uv.lock)
+    # A legacy server.py and dependency set would leave uvicorn with nothing to serve.
+    if [ $LEGACY_PORTAL -eq 1 ]; then
+      echo "  WARNING: backup predates the FastHTML portal — keeping the current server.py, pyproject.toml and uv.lock."
+      echo "           Re-add any custom Python dependencies and port custom tabs by hand (see .claude/rules/portal-app.md)."
+      ROOT_RESTORE=()  # AGENTS.md is merged in Phase 4a instead
+    fi
+    for p in ${ROOT_RESTORE[@]+"${ROOT_RESTORE[@]}"}; do
       if [ -f "$RESTORE_DIR/agent/$p" ]; then
         cp -f "$RESTORE_DIR/agent/$p" "/agent/$p" \
           || echo "  WARNING: failed to restore /agent/$p — continuing."
       fi
     done
-    if [ -d "$RESTORE_DIR/agent/.streamlit" ]; then
-      cp -rf "$RESTORE_DIR/agent/.streamlit/." /agent/.streamlit/ \
-        || echo "  WARNING: failed to restore /agent/.streamlit — continuing."
-    fi
     echo "  Restored repo-root agent-modifiable files."
   else
     echo "  No root_files.zip in this backup — skipping repo-root file restore."
@@ -269,6 +277,12 @@ if [ $TAIL_ONLY -eq 0 ]; then
         continue
       fi
 
+      if [ $LEGACY_PORTAL -eq 1 ]; then
+        case "$repo_rel" in
+          skills/developing-with-streamlit/*) continue ;; # no longer applies
+        esac
+      fi
+
       if [ -e "$dst_file" ]; then
         printf '%s\n' "$dst_file" >> "$SKIPPED_LOG"
       else
@@ -285,6 +299,10 @@ if [ $TAIL_ONLY -eq 0 ]; then
   selective_copy "$RESTORE_DIR/agent/scripts"  /agent/scripts
   selective_copy "$RESTORE_DIR/agent/skills"   /agent/skills
   selective_copy "$RESTORE_DIR/agent/services" /agent/services
+  # A legacy AGENTS.md describes the old portal: merge the agent's own edits only.
+  if [ $LEGACY_PORTAL -eq 1 ] && [ -f "$RESTORE_DIR/agent/AGENTS.md" ]; then
+    printf '%s\n' /agent/AGENTS.md >> "$SKIPPED_LOG"
+  fi
 
   SKIPPED_COUNT=$(wc -l < "$SKIPPED_LOG" | tr -d ' ')
   echo "  Skipped (already exist): $SKIPPED_COUNT files — log: $SKIPPED_LOG"
@@ -382,6 +400,7 @@ if [ $TAIL_ONLY -eq 0 ]; then
       # logged for manual review (no git history to 3-way merge against).
       # Protected paths are never patched.
       PATHSPECS=()
+      LEGACY_SKIPPED=0
       while IFS= read -r dst_file; do
         rel="${dst_file#/agent/}"
         src_file="$RESTORE_DIR/agent/$rel"
@@ -395,6 +414,12 @@ if [ $TAIL_ONLY -eq 0 ]; then
           printf '%s\n' "$dst_file" >> "$UNTRACKED_LOG"
           continue
         fi
+        # Never patch Streamlit code into the FastHTML portal: port it by hand.
+        if [ $LEGACY_PORTAL -eq 1 ] && [[ "$rel" == app/* ]]; then
+          printf '%s\n' "$rel" >> "$MANUAL_REVIEW_LOG"
+          LEGACY_SKIPPED=$((LEGACY_SKIPPED + 1))
+          continue
+        fi
         PATHSPECS+=("$rel")
       done < "$SKIPPED_LOG"
 
@@ -402,6 +427,10 @@ if [ $TAIL_ONLY -eq 0 ]; then
       if [ "$UNTRACKED_COUNT" -gt 0 ]; then
         echo "  $UNTRACKED_COUNT untracked-but-divergent file(s) — see $UNTRACKED_LOG"
         echo "  (left untouched; review manually via Phase 4b diff loop)"
+      fi
+
+      if [ $LEGACY_SKIPPED -gt 0 ]; then
+        echo "  $LEGACY_SKIPPED old Streamlit portal file(s) not merged — see $MANUAL_REVIEW_LOG"
       fi
 
       APPLIED=0

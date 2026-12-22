@@ -1,373 +1,495 @@
-"""Tab: Memory — consolidated Journal + Logs + Goals + Memory Files."""
+"""Tab: Memory — overview strip plus Journal, Logs, Goals and Memory Files.
 
-import io
+Regions re-render independently through HTMX so the client-side sub-tab
+selection survives actions:
+  memory/journal       journal page (offset) → #mem-journal
+  memory/log/toggle    bash-log Details toggle → that log row
+  memory/log/refresh   re-read a log's stdout/stderr → that log row
+  memory/goals         status filter → #mem-goals
+  memory/file          file selector → #mem-file-view
+"""
+
+from __future__ import annotations
+
 import re
+from urllib.parse import quote
 
-import streamlit as st
+from fasthtml.common import Code, Div, Form, Span, Strong, Style
 
-from app.shared import (
-    _STATUS_COLORS,
-    _STATUS_MD_COLORS,
-    _badge,
-    message_source,
-)
+from app import ui
+from app.shared import _STATUS_MD_COLORS, message_source
+
+PAGE_SIZE = 20
+_STATUS_ICONS = {
+    "completed": "✅",
+    "failed": "❌",
+    "in_progress": "🔄",
+    "pending": "⏳",
+}
+
+_CSS = Style("""
+#mem-root .mem-log-row { border-bottom: 1px solid var(--border); padding: 4px 0; }
+#mem-root .mem-log-head { display: flex; align-items: center; gap: 0.5rem; }
+#mem-root .mem-log-detail { margin: 0.4rem 0 0.6rem; }
+#mem-root .mem-pager { display: grid; grid-template-columns: 1fr 2fr 1fr; align-items: center; gap: 1rem; margin-top: 0.75rem; }
+#mem-root .mem-pager > :last-child { justify-self: end; }
+#mem-root .mem-timeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); gap: 0.5rem; }
+#mem-root .mem-hist-item { padding: 3px 0; }
+""")
+
+
+def _ts(v) -> str:
+    return str(v or "")[:19].replace("T", " ")
+
+
+def _status_md(status: str) -> str:
+    """Coloured status text for expander labels (inline markdown only)."""
+    label = status.replace("_", " ")
+    return f":{_STATUS_MD_COLORS.get(status, 'gray')}[**{label}**]"
 
 
 def _format_size(num_bytes) -> str:
-    if num_bytes is None:
-        return "—"
+    size = float(num_bytes or 0)
     for unit in ("B", "KB", "MB", "GB"):
-        if num_bytes < 1024:
-            return (
-                f"{num_bytes:.0f} {unit}" if unit == "B" else f"{num_bytes:.1f} {unit}"
-            )
-        num_bytes /= 1024
-    return f"{num_bytes:.1f} TB"
+        if size < 1024:
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
 
 
-def _show_image(path: str, caption: str) -> None:
-    """Render an image from a local file path using PIL bytes (most robust approach)."""
-    try:
-        from PIL import Image
+# ── Overview ──────────────────────────────────────────────────────────────
+def _overview():
+    """Entry counts and store sizes, pre-computed by scripts/metrics_db.py."""
+    from app.data.metrics import is_available, load_memory_overview
 
-        with open(path, "rb") as f:
-            data = f.read()
-        img = Image.open(io.BytesIO(data))
-        st.image(img, caption=caption)
-    except Exception as exc:
-        st.error(f"Could not display image {caption}: {exc}")
+    if not is_available():
+        return ui.section(
+            "Memory Overview",
+            ui.empty("Metrics store not available yet — collected at cycle close."),
+        )
+    o = load_memory_overview()
 
+    def cell(label, value, note):
+        return Div(ui.metric(label, value), ui.caption(note))
 
-def render():
-    from app.data.metrics import load_memory_overview
-    from app.data import (
-        load_journal,
-        load_goals,
-        load_logs,
-        load_log_detail,
-        load_inbox_history,
-        load_cycles,
-        load_memory_files,
-        read_memory_file,
+    return ui.section(
+        "Memory Overview",
+        ui.kpis(
+            cell(
+                "Long-term Memory",
+                _format_size(o["ltm_bytes"]),
+                "long_term_memory.lancedb",
+            ),
+            cell(
+                "Journal Entries",
+                o["journal_active"] + o["journal_archived"],
+                f"{o['journal_active']} active · {o['journal_archived']} archived",
+            ),
+            cell(
+                "Inbox History",
+                o["inbox_history"],
+                _format_size(o["inbox_history_bytes"]),
+            ),
+            cell(
+                "Outbox History",
+                o["outbox_history"],
+                _format_size(o["outbox_history_bytes"]),
+            ),
+            cell(
+                "Cycles",
+                o["cycles_active"] + o["cycles_archived"],
+                f"{o['cycles_active']} active · {o['cycles_archived']} archived",
+            ),
+        ),
     )
 
-    # ── Memory Overview (top section) ─────────────────────────
-    # Pre-computed by scripts/metrics_db.py — these are counts over journal,
-    # cycles, and the message histories, plus a walk of the LanceDB store.
-    # Deriving them here meant six full JSON parses per render.
-    overview = load_memory_overview()
-    journal_n = overview["journal_active"]
-    archive_n = overview["journal_archived"]
-    cycles_n = overview["cycles_active"]
-    cycles_archive_n = overview["cycles_archived"]
 
-    st.subheader("Memory Overview")
-    o1, o2, o3, o4, o5 = st.columns(5)
-    with o1:
-        st.metric("Long-term Memory", _format_size(overview["ltm_bytes"]))
-        st.caption("long_term_memory.lancedb")
-    with o2:
-        st.metric("Journal Entries", f"{journal_n + archive_n}")
-        st.caption(f"{journal_n} active · {archive_n} archived")
-    with o3:
-        st.metric("Inbox History", f"{overview['inbox_history']}")
-        st.caption(_format_size(overview["inbox_history_bytes"]))
-    with o4:
-        st.metric("Outbox History", f"{overview['outbox_history']}")
-        st.caption(_format_size(overview["outbox_history_bytes"]))
-    with o5:
-        st.metric("Cycles", f"{cycles_n + cycles_archive_n}")
-        st.caption(f"{cycles_n} active · {cycles_archive_n} archived")
+# ── Journal ───────────────────────────────────────────────────────────────
+def _journal(sess):
+    from app.data import load_journal
 
-    st.divider()
+    offset = int(ui.state(sess).get("journal_offset", 0) or 0)
+    result = load_journal(limit=PAGE_SIZE, offset=offset)
+    entries = result.get("entries", [])
+    total = result.get("total", 0)
+    has_more = result.get("has_more", False)
 
-    # ── 4 sub-tabs ────────────────────────────────────────────
-    tab_journal, tab_logs, tab_goals, tab_memfiles = st.tabs(
-        ["📓 Journal", "📋 Logs", "🎯 Goals", "🗂 Memory Files"]
+    out = [ui.subheader(f"Journal ({total} entries)")]
+    if not entries:
+        out.append(
+            ui.info("No journal entries yet. The agent writes here after each cycle.")
+        )
+    for entry in entries:
+        cycle = entry.get("cycle_number", "?")
+        goal = str(entry.get("cycle_goal", "Unknown") or "Unknown")
+        status = str(entry.get("cycle_status") or "completed")
+        icon = {"completed": "✅", "failed": "❌", "in_progress": "🔄"}.get(
+            status, "⏳"
+        )
+        entry_type = entry.get("cycle_type", "")
+        category = entry.get("cycle_category", "")
+        actions = entry.get("actions", []) or []
+        summary = entry.get("summary") or entry.get("outcome", "")
+        body = []
+        if entry_type:
+            body.append(
+                ui.caption(
+                    f"Type: {entry_type}"
+                    + (f" · Category: {category}" if category else "")
+                )
+            )
+        body.append(ui.md(f"**Goal:** {goal}"))
+        if actions:
+            body.append(ui.md("**Actions:**"))
+            body.append(ui.md("\n".join(f"- {str(a).strip()}" for a in actions)))
+        if summary:
+            body.append(ui.md(f"**Summary:** {summary}"))
+        if not actions and not summary:
+            body.append(ui.caption("(No details)"))
+        out.append(
+            ui.expander(
+                f"{icon} {_status_md(status)} · Cycle {cycle} — "
+                f"{goal[:60]} "
+                f"`{_ts(entry.get('timestamp'))}`",
+                *body,
+            )
+        )
+
+    page_num = offset // PAGE_SIZE + 1
+    total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE if total > 0 else 1
+
+    def _nav(label, new_offset):
+        return ui.btn(
+            label,
+            hx_get=f"memory/journal?offset={new_offset}",
+            hx_target="#mem-journal",
+            hx_swap="innerHTML",
+        )
+
+    out.append(
+        Div(
+            _nav("← Previous", max(0, offset - PAGE_SIZE)) if offset > 0 else Div(),
+            ui.caption(f"Page {page_num} of {total_pages} ({total} total)"),
+            _nav("Next →", offset + PAGE_SIZE) if has_more else Div(),
+            cls="mem-pager",
+        )
     )
+    return Div(*out)
 
-    # ── Journal sub-tab ───────────────────────────────────────
-    with tab_journal:
-        PAGE_SIZE = 20
-        if "journal_offset" not in st.session_state:
-            st.session_state.journal_offset = 0
 
-        offset = st.session_state.journal_offset
-        result = load_journal(limit=PAGE_SIZE, offset=offset)
-        entries = result.get("entries", [])
-        total = result.get("total", 0)
-        has_more = result.get("has_more", False)
+# ── Logs ──────────────────────────────────────────────────────────────────
+def _log_dom_id(num) -> str:
+    return "mem-log-" + re.sub(r"[^A-Za-z0-9_-]", "_", str(num))
 
-        st.subheader(f"Journal ({total} entries)")
 
-        if not entries:
-            st.info("No journal entries yet. The agent writes here after each cycle.")
-        else:
-            for entry in entries:
-                cycle = entry.get("cycle_number", "?")
-                goal = entry.get("cycle_goal", "Unknown")
-                status = entry.get("cycle_status", "completed")
-                ts = str(entry.get("timestamp", ""))[:19].replace("T", " ")
-                status_icon = {
-                    "completed": "✅",
-                    "failed": "❌",
-                    "in_progress": "🔄",
-                }.get(status, "⏳")
-                status_md_color = _STATUS_MD_COLORS.get(status, "gray")
-                status_label = (status or "pending").replace("_", " ")
+def _log_row(sess, log: dict):
+    from app.data import load_log_detail
 
-                with st.expander(
-                    f"{status_icon} :{status_md_color}[**{status_label}**] · "
-                    f"Cycle {cycle} — {goal[:60]} `{ts}`"
-                ):
-                    entry_type = entry.get("cycle_type", "")
-                    category = entry.get("cycle_category", "")
-                    actions = entry.get("actions", [])
-                    summary = entry.get("summary") or entry.get("outcome", "")
-                    if entry_type:
-                        st.caption(
-                            f"Type: {entry_type}"
-                            + (f" · Category: {category}" if category else "")
-                        )
-                    st.markdown(f"**Goal:** {goal}")
-                    if actions:
-                        st.markdown("**Actions:**")
-                        for action in actions:
-                            st.markdown(f"- {action}")
-                    if summary:
-                        st.markdown(f"**Summary:** {summary}")
-                    if not actions and not summary:
-                        st.caption("(No details)")
+    num = log.get("command_num", "?")
+    cmd = (log.get("command") or "")[:60]
+    status = log.get("status", "unknown")
+    duration = log.get("duration_seconds")
+    dur_str = f" ({duration}s)" if duration is not None else ""
+    badge = {"completed": "✅", "failed": "❌", "running": "⏳", "exited": "⚠️"}.get(
+        status, "•"
+    )
+    dom_id = _log_dom_id(num)
+    shown = bool(ui.state(sess).get("mem_log_open", {}).get(str(num)))
 
-        # Pagination controls
-        col_prev, col_info, col_next = st.columns([1, 2, 1])
-        with col_prev:
-            if offset > 0:
-                if st.button("← Previous", key="mem_journal_prev"):
-                    st.session_state.journal_offset = max(0, offset - PAGE_SIZE)
-                    st.rerun()
-        with col_info:
-            page_num = offset // PAGE_SIZE + 1
-            total_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE if total > 0 else 1
-            st.caption(f"Page {page_num} of {total_pages} ({total} total)")
-        with col_next:
-            if has_more:
-                if st.button("Next →", key="mem_journal_next"):
-                    st.session_state.journal_offset = offset + PAGE_SIZE
-                    st.rerun()
-
-    # ── Logs sub-tab ──────────────────────────────────────────
-    with tab_logs:
-        # Bash logs
-        st.subheader("Bash Logs")
-        logs = load_logs() or []
-
-        if not logs:
-            st.caption("No bash logs yet.")
-        else:
-            for i, log in enumerate(reversed(logs)):
-                num = log.get("command_num", "?")
-                cmd = (log.get("command") or "")[:60]
-                status = log.get("status", "unknown")
-                started = str(log.get("started_at", ""))[:19].replace("T", " ")
-                duration = log.get("duration_seconds")
-                dur_str = f" ({duration}s)" if duration is not None else ""
-
-                status_badge = {
-                    "completed": "✅",
-                    "failed": "❌",
-                    "running": "⏳",
-                    "exited": "⚠️",
-                }.get(status, "•")
-
-                col1, col2 = st.columns([4, 1])
-                with col1:
-                    st.markdown(
-                        f"{status_badge} **#{num}** `{cmd}` — {started}{dur_str}"
-                    )
-                detail_key = f"mem_show_log_{num}"
-                with col2:
-                    if st.button("Details", key=f"mem_log_detail_btn_{i}_{num}"):
-                        st.session_state[detail_key] = not st.session_state.get(
-                            detail_key, False
-                        )
-
-                if st.session_state.get(detail_key, False):
-                    detail = load_log_detail(num)
-                    if detail:
-                        with st.container():
-                            st.caption(
-                                f"PID: {detail.get('pid')} | Exit code: {detail.get('exit_code', 'N/A')}"
-                            )
-                            tab_out, tab_err = st.tabs(["stdout", "stderr"])
-                            with tab_out:
-                                stdout = detail.get("stdout", "")
-                                st.code(
-                                    stdout if stdout else "(empty)", language="text"
-                                )
-                            with tab_err:
-                                stderr = detail.get("stderr", "")
-                                st.code(
-                                    stderr if stderr else "(empty)", language="text"
-                                )
-                            if st.button("Refresh", key=f"mem_refresh_log_{num}"):
-                                load_log_detail.clear()
-                                st.rerun()
-                    else:
-                        st.warning(f"Log #{num} not found.")
-
-        st.divider()
-
-        # Command history — sourced from inbox_history.json (archived inbox
-        # captures portal submissions plus Telegram / agent-forwarded inputs).
-        st.subheader("Command History")
-        history = load_inbox_history() or []
-
-        if not history:
-            st.caption("No command history yet.")
-        else:
-            type_icons = {"goal": "🎯", "message": "💬", "bash": "💻"}
-            for cmd in reversed(history[-30:]):
-                if not isinstance(cmd, dict):
-                    continue
-                cmd_type = cmd.get("type", "?")
-                icon = type_icons.get(cmd_type, "•")
-                raw = cmd.get("content") or ""
-                if not isinstance(raw, str):
-                    raw = str(raw)
-                content = raw[:80]
-                source = message_source(cmd) or cmd.get("channel") or ""
-                ts = str(cmd.get("timestamp", ""))[:19].replace("T", " ")
-                st.markdown(f"{icon} **[{cmd_type}]** {content}")
-                st.caption(f"{source} | {ts}" if source else ts)
-
-        st.divider()
-
-        # Cycle timeline
-        st.subheader("Cycle Timeline")
-        cycles = load_cycles() or []
-
-        if not cycles:
-            st.caption("No cycles recorded yet.")
-        else:
-            recent = cycles[-10:]
-            cols = st.columns(min(len(recent), 10))
-            for i, cycle in enumerate(recent):
-                col_idx = i % len(cols)
-                with cols[col_idx]:
-                    cycle_num = cycle.get("cycle", "?")
-                    c_status = cycle.get("status", "unknown")
-                    dur = cycle.get("duration_seconds")
-                    cycle_type = cycle.get("type", "")
-                    c_icon = {
-                        "completed": "✅",
-                        "failed": "❌",
-                        "in_progress": "🔄",
-                    }.get(c_status, "⏳")
-                    st.markdown(f"{c_icon} **#{cycle_num}**")
-                    if cycle_type:
-                        st.caption(cycle_type[:12])
-                    if dur is not None:
-                        st.caption(f"{dur}s")
-
-            with st.expander(f"All {len(cycles)} cycles"):
-                rows = []
-                for c in reversed(cycles):
-                    rows.append(
-                        {
-                            "Cycle": c.get("cycle_number", ""),
-                            "Type": c.get("cycle_type", ""),
-                            "Status": c.get("cycle_status", ""),
-                            "Duration (s)": c.get("duration_seconds"),
-                            "Goal": (c.get("cycle_goal") or "")[:60],
-                            "Start": str(c.get("start", ""))[:19].replace("T", " "),
-                        }
-                    )
-                st.dataframe(rows, width="stretch")
-
-    # ── Goals sub-tab ─────────────────────────────────────────
-    with tab_goals:
-        st.subheader("Goals")
-        goals = load_goals() or []
-
-        if not goals:
-            st.info("No goals yet.")
-        else:
-            # Status filter
-            all_statuses = sorted(set(g.get("status", "unknown") for g in goals))
-            selected_status = st.selectbox(
-                "Filter by status",
-                ["all"] + all_statuses,
-                key="mem_goal_status_filter",
+    head = Div(
+        Div(
+            Span(f"{badge} "),
+            Strong(f"#{num}"),
+            " ",
+            Code(cmd),
+            f" — {_ts(log.get('started_at'))}{dur_str}",
+            cls="grow",
+        ),
+        ui.btn(
+            "Details",
+            cls="sm",
+            hx_post=f"memory/log/toggle?num={quote(str(num))}",
+            hx_target=f"#{dom_id}",
+            hx_swap="outerHTML",
+        ),
+        cls="mem-log-head",
+    )
+    detail = ""
+    if shown:
+        d = load_log_detail(num)
+        if d:
+            stdout = d.get("stdout", "")
+            stderr = d.get("stderr", "")
+            detail = Div(
+                ui.caption(
+                    f"PID: {d.get('pid') or 'N/A'} | Exit code: "
+                    f"{d.get('exit_code', 'N/A')}"
+                ),
+                ui.tabs(
+                    [
+                        ("stdout", ui.code(stdout or "(empty)", "text")),
+                        ("stderr", ui.code(stderr or "(empty)", "text")),
+                    ]
+                ),
+                ui.btn(
+                    "Refresh",
+                    cls="sm",
+                    hx_post=f"memory/log/refresh?num={quote(str(num))}",
+                    hx_target=f"#{dom_id}",
+                    hx_swap="outerHTML",
+                ),
+                cls="mem-log-detail",
             )
-            filtered = (
-                goals
-                if selected_status == "all"
-                else [g for g in goals if g.get("status") == selected_status]
-            )
+        else:
+            detail = ui.warning(f"Log #{num} not found.")
+    return Div(head, detail, id=dom_id, cls="mem-log-row")
 
-            status_icons = {
-                "completed": "✅",
-                "failed": "❌",
-                "in_progress": "🔄",
-                "pending": "⏳",
+
+def _find_log(num: str):
+    from app.data import load_logs
+
+    for log in load_logs() or []:
+        if str(log.get("command_num", "?")) == str(num):
+            return log
+    return None
+
+
+def _logs(sess):
+    from app.data import load_cycles, load_inbox_history, load_logs
+
+    out = [ui.subheader("Bash Logs")]
+    logs = load_logs() or []
+    if not logs:
+        out.append(ui.caption("No bash logs yet."))
+    else:
+        out.append(Div(*[_log_row(sess, log) for log in reversed(logs)]))
+    out.append(ui.divider())
+
+    out.append(ui.subheader("Command History"))
+    # Archived inbox: portal submissions plus Telegram / agent-forwarded inputs.
+    history = [m for m in load_inbox_history() or [] if isinstance(m, dict)]
+    if not history:
+        out.append(ui.caption("No command history yet."))
+    else:
+        type_icons = {"goal": "🎯", "message": "💬", "bash": "💻"}
+        for cmd in reversed(history[-30:]):
+            cmd_type = cmd.get("type", "?")
+            content = str(cmd.get("content") or "")[:80]
+            source = message_source(cmd) or cmd.get("channel") or ""
+            ts = _ts(cmd.get("timestamp"))
+            out.append(
+                Div(
+                    ui.md(
+                        f"{type_icons.get(cmd_type, '•')} **[{cmd_type}]** "
+                        f"{content}"
+                    ),
+                    ui.caption(f"{source} | {ts}" if source else ts),
+                    cls="mem-hist-item",
+                )
+            )
+    out.append(ui.divider())
+
+    out.append(ui.subheader("Cycle Timeline"))
+    cycles = load_cycles() or []
+    if not cycles:
+        out.append(ui.caption("No cycles recorded yet."))
+    else:
+        cells = []
+        for cycle in cycles[-10:]:
+            c_icon = {"completed": "✅", "failed": "❌", "in_progress": "🔄"}.get(
+                cycle.get("cycle_status"), "⏳"
+            )
+            cycle_type = str(cycle.get("cycle_type") or "")
+            dur = cycle.get("duration_seconds")
+            cells.append(
+                Div(
+                    ui.md(f"{c_icon} **#{cycle.get('cycle_number', '?')}**"),
+                    ui.caption(cycle_type[:12]) if cycle_type else "",
+                    ui.caption(f"{dur}s") if dur is not None else "",
+                )
+            )
+        out.append(Div(*cells, cls="mem-timeline"))
+        rows = [
+            {
+                "Cycle": c.get("cycle_number", ""),
+                "Type": c.get("cycle_type", ""),
+                "Status": c.get("cycle_status", ""),
+                "Duration (s)": c.get("duration_seconds"),
+                "Goal": str(c.get("cycle_goal") or "")[:60],
+                "Start": _ts(c.get("start")),
             }
+            for c in reversed(cycles)
+        ]
+        out.append(ui.expander(f"All {len(cycles)} cycles", ui.dataframe(rows)))
+    return Div(*out)
 
-            # Summary metrics
-            total = len(goals)
-            completed = sum(1 for g in goals if g.get("status") == "completed")
-            failed = sum(1 for g in goals if g.get("status") == "failed")
-            in_progress = sum(1 for g in goals if g.get("status") == "in_progress")
-            pending = sum(1 for g in goals if g.get("status") == "pending")
 
-            m1, m2, m3, m4, m5 = st.columns(5)
-            with m1:
-                st.metric("Total", total)
-            with m2:
-                st.metric("Completed", completed)
-            with m3:
-                st.metric("Failed", failed)
-            with m4:
-                st.metric("In Progress", in_progress)
-            with m5:
-                st.metric("Pending", pending)
+# ── Goals ─────────────────────────────────────────────────────────────────
+def _goals_list(goals: list, selected: str):
+    filtered = (
+        goals
+        if selected == "all"
+        else [g for g in goals if g.get("status") == selected]
+    )
+    total = len(goals)
 
-            st.caption(f"Showing {len(filtered)} of {total} goals")
+    def _count(s):
+        return sum(1 for g in goals if g.get("status") == s)
 
-            for g in reversed(filtered):
-                g_status = g.get("status", "unknown")
-                icon = status_icons.get(g_status, "•")
-                content = g.get("content") or g.get("goal") or ""
-                created = (g.get("created_at") or g.get("source_timestamp") or "")[
-                    :19
-                ].replace("T", " ")
-                with st.expander(f"{icon} {content[:80]} `{g_status}`"):
-                    s_color = _STATUS_COLORS.get(g_status, "#666")
-                    st.markdown(
-                        _badge(g_status.replace("_", " "), s_color),
-                        unsafe_allow_html=True,
-                    )
-                    st.markdown(f"**Goal:** {content}")
-                    st.caption(f"Created: {created}")
-                    if g.get("id"):
-                        st.caption(f"ID: {g['id']}")
-
-    # ── Memory Files sub-tab ──────────────────────────────────
-    with tab_memfiles:
-        st.subheader("Memory Files")
-        memory_files = [f for f in (load_memory_files() or []) if f.endswith(".md")]
-
-        if not memory_files:
-            st.caption("No markdown memory files found in /agent/memory/")
-        else:
-            selected_mem = st.selectbox(
-                "Select file", memory_files, key="mem_file_select"
+    out = [
+        ui.kpis(
+            ui.metric("Total", total),
+            ui.metric("Completed", _count("completed")),
+            ui.metric("Failed", _count("failed")),
+            ui.metric("In Progress", _count("in_progress")),
+            ui.metric("Pending", _count("pending")),
+            min_width=110,
+        ),
+        ui.caption(f"Showing {len(filtered)} of {total} goals"),
+    ]
+    for g in reversed(filtered):
+        g_status = str(g.get("status") or "unknown")
+        content = str(g.get("content") or g.get("goal") or "")
+        created = _ts(g.get("created_at") or g.get("source_timestamp"))
+        out.append(
+            ui.expander(
+                f"{_STATUS_ICONS.get(g_status, '•')} {content[:80]} " f"`{g_status}`",
+                ui.pill(g_status.replace("_", " "), ui.status_tone(g_status)),
+                ui.md(f"**Goal:** {content}"),
+                ui.caption(f"Created: {created}"),
+                ui.caption(f"ID: {g['id']}") if g.get("id") else "",
             )
-            if selected_mem:
-                content = read_memory_file(selected_mem)
-                if content is None:
-                    st.error(f"Could not read: {selected_mem}")
-                else:
-                    fixed = re.sub(r"(?<![A-Za-z0-9_/])/agent/", "/_/agent/", content)
-                    st.markdown(fixed)
-                    st.caption(f"Size: {len(content)} chars")
+        )
+    return Div(*out)
+
+
+def _goals(sess):
+    from app.data import load_goals
+
+    goals = load_goals() or []
+    out = [ui.subheader("Goals")]
+    if not goals:
+        out.append(ui.info("No goals yet."))
+        return Div(*out)
+    statuses = ["all"] + sorted(set(str(g.get("status", "unknown")) for g in goals))
+    selected = ui.state(sess).get("mem_goal_status_filter", "all")
+    if selected not in statuses:
+        selected = "all"
+    out.append(
+        Form(
+            ui.selectbox("Filter by status", "status", statuses, value=selected),
+            hx_get="memory/goals",
+            hx_trigger="change",
+            hx_target="#mem-goals",
+            hx_swap="innerHTML",
+        )
+    )
+    out.append(Div(_goals_list(goals, selected), id="mem-goals"))
+    return Div(*out)
+
+
+# ── Memory files ──────────────────────────────────────────────────────────
+def _markdown_files() -> list[str]:
+    from app.data import load_memory_files
+
+    return [f for f in load_memory_files() or [] if f.endswith(".md")]
+
+
+def _file_view(name: str):
+    from app.data import read_memory_file
+
+    content = read_memory_file(name) if name in _markdown_files() else None
+    if content is None:
+        return ui.error(f"Could not read: {name}")
+    # Paths under /agent/ open in the Caddy file browser.
+    linked = re.sub(r"(?<![A-Za-z0-9_/])/agent/", "/_/agent/", content)
+    return Div(ui.md(linked), ui.caption(f"Size: {len(content)} chars"))
+
+
+def _memfiles(sess):
+    out = [ui.subheader("Memory Files")]
+    files = _markdown_files()
+    if not files:
+        out.append(ui.caption("No markdown memory files found in /agent/memory/"))
+        return Div(*out)
+    selected = ui.state(sess).get("mem_file_select")
+    if selected not in files:
+        selected = files[0]
+    out.append(
+        Form(
+            ui.selectbox("Select file", "name", files, value=selected),
+            hx_get="memory/file",
+            hx_trigger="change",
+            hx_target="#mem-file-view",
+            hx_swap="innerHTML",
+        )
+    )
+    out.append(Div(_file_view(selected), id="mem-file-view"))
+    return Div(*out)
+
+
+# ── Page ──────────────────────────────────────────────────────────────────
+def _guard(label, fn, *args):
+    return ui.guard("Memory", label, fn, *args)
+
+
+def render(req, sess):
+    return Div(
+        _CSS,
+        _guard("Memory Overview", _overview),
+        ui.tabs(
+            [
+                (
+                    "📓 Journal",
+                    Div(_guard("Journal", _journal, sess), id="mem-journal"),
+                ),
+                ("📋 Logs", _guard("Logs", _logs, sess)),
+                ("🎯 Goals", _guard("Goals", _goals, sess)),
+                ("🗂 Memory Files", _guard("Memory Files", _memfiles, sess)),
+            ],
+            key="mem",
+        ),
+        id="mem-root",
+    )
+
+
+def register(rt):
+    @rt("/memory/journal")
+    def get_journal(req, sess, offset: int = 0):
+        ui.state(sess)["journal_offset"] = max(0, int(offset))
+        return _journal(sess)
+
+    def _log_action(sess, num: str, refresh: bool):
+        from app.data import load_log_detail
+
+        st_ = ui.state(sess)
+        opened = st_.setdefault("mem_log_open", {})
+        if refresh:
+            load_log_detail.clear()
+            opened[str(num)] = True
+        else:
+            opened[str(num)] = not opened.get(str(num), False)
+        log = _find_log(num)
+        if log is None:
+            return Div(ui.warning(f"Log #{num} not found."), id=_log_dom_id(num))
+        return _log_row(sess, log)
+
+    @rt("/memory/log/toggle", methods=["post"])
+    def post_log_toggle(req, sess, num: str = ""):
+        return _log_action(sess, num, refresh=False)
+
+    @rt("/memory/log/refresh", methods=["post"])
+    def post_log_refresh(req, sess, num: str = ""):
+        return _log_action(sess, num, refresh=True)
+
+    @rt("/memory/goals")
+    def get_goals(req, sess, status: str = "all"):
+        from app.data import load_goals
+
+        ui.state(sess)["mem_goal_status_filter"] = status
+        return _goals_list(load_goals() or [], status)
+
+    @rt("/memory/file")
+    def get_file(req, sess, name: str = ""):
+        ui.state(sess)["mem_file_select"] = name
+        return _file_view(name)

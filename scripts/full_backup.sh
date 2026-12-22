@@ -74,7 +74,7 @@ zip_dir          services  /agent/services
 zip_dir          test      /agent/test
 
 # Repo-root agent-modifiable files (constitution permits: /agent/*.py,
-# AGENTS.md, pyproject.toml, .streamlit/config.toml). Forbidden-to-modify
+# AGENTS.md, pyproject.toml). Forbidden-to-modify
 # items (constitution.md, system.md, agent.sh, heartbeat.sh, bootstrap.sh,
 # Caddyfile, app/commands_tab.py, scripts/app_check.py) are intentionally
 # omitted — they come back from bootstrap on the target.
@@ -84,8 +84,7 @@ for p in \
   /agent/server.py \
   /agent/AGENTS.md \
   /agent/pyproject.toml \
-  /agent/uv.lock \
-  /agent/.streamlit
+  /agent/uv.lock
 do
   [ -e "$p" ] && ROOT_PARTS+=("$p")
 done

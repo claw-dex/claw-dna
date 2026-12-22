@@ -3,7 +3,7 @@
 > **Enum Reference:** See `prompts/enum.md` for valid `agent_status` values used during bootstrap.
 
 This is your very first cycle. The multi-service gateway is running:
-Caddy (port 8080) and Streamlit (port 8081 at /app/).
+Caddy (port 8080) and the web portal (FastHTML via uvicorn, port 8081 at /app/).
 Your task: initialize your memory and evolve the agent to serve the user's first goal.
 
 ## Step 0: Check for Migration Backup
@@ -52,15 +52,15 @@ as the `BACKUP_ZIP` variable referenced throughout the skill. Skip or modify
 individual phases only if the preserved goal explicitly tells you to (and log
 what you skipped in the cycle-close summary).
 
-### Step 0.2b — Verify and Fix Streamlit Portal Health
+### Step 0.2b — Verify and Fix Web Portal Health
 
-After Recovery completes, you **must** verify that the Streamlit portal is fully functional and accessible. Since a migration restores files, dependencies, and configurations from another environment, conflicts or mismatches can easily break the Streamlit app, locking the user out of the agent portal.
+After Recovery completes, you **must** verify that the web portal is fully functional and accessible. Since a migration restores files, dependencies, and configurations from another environment, conflicts or mismatches can easily break the portal app, locking the user out of the agent portal.
 
 Run the following checks and fix any issues before proceeding:
 
 1. **Verify local health endpoint and page content**:
    ```bash
-   curl -s http://localhost:8081/app/_stcore/health
+   curl -s http://localhost:8081/app/healthz
    curl -s http://localhost:8081/app/
    ```
    Confirm that the health endpoint returns `ok` and the home page returns HTML content.
@@ -81,9 +81,9 @@ Run the following checks and fix any issues before proceeding:
      ```bash
      uv run python scripts/service_manager.py status
      ```
-     Ensure both Streamlit and Caddy services are running. Check portal config `/agent/memory/portal_config.json` and Caddyfile settings.
+     Ensure both the portal and Caddy services are running. Check portal config `/agent/memory/portal_config.json` and Caddyfile settings.
 
-Do **not** proceed to Step 0.3 or close the cycle until the Streamlit portal is healthy and passes `scripts/app_check.py`.
+Do **not** proceed to Step 0.3 or close the cycle until the web portal is healthy and passes `scripts/app_check.py`.
 
 ### Step 0.3 — Restore the preserved goal
 
@@ -166,9 +166,10 @@ Skim what already exists:
 Based on the user's first goal, decide what needs to change to make the agent useful for
 that goal. Consider:
 
-1. **Portal UI** — Does the current Streamlit UI serve this goal? Check TAB_REGISTRY in
-   `server.py` and the modules in `app/`. If not, redesign by editing `server.py` and/or
-   `app/*.py`. Streamlit's hot-reload (`runOnSave = true`) applies changes automatically.
+1. **Portal UI** — Does the current portal UI serve this goal? Check TAB_REGISTRY in
+   `app/main.py` and the modules in `app/`. If not, redesign by editing `app/main.py` and/or
+   `app/*.py` (conventions: `.claude/rules/portal-app.md`). uvicorn's `--reload` applies
+   changes automatically.
 2. **Capabilities** — What tools, scripts, or integrations does the agent need? Install
    packages via `pyproject.toml` + `uv sync`. Create utility scripts in `/agent/scripts/`.
 3. **Memory structure** — Does `state.json` need extra fields for tracking goal-specific state?
@@ -177,23 +178,16 @@ that goal. Consider:
 
 Pick ONE high-impact improvement that directly serves the goal. Do it well.
 
-**Always update the Streamlit page emoji** in `server.py` to one that best
-reflects the agent's character for this goal. Replace the `page_icon` value
-in the `st.set_page_config(...)` call (and the `page_title` if a new title
-fits better):
+**Always update the portal emoji** in `app/main.py` to one that best reflects
+the agent's character for this goal, and the title if a new one fits better:
 
 ```python
-# ── Page config (must be first Streamlit call) ────────────────
-st.set_page_config(
-    page_title="Autonomous AI Agent",  # ← pick a title that best reflects the agent's character. If you are given a name in the bootstrap goal, the title must include it.
-    page_icon="🚀",  # ← pick a fresh emoji that fits this agent's character. If you are given an emoji in the bootstrap goal, you must use it here.
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
+PORTAL_TITLE = "Autonomous AI Agent"  # ← pick a title that best reflects the agent's character. If you are given a name in the bootstrap goal, the title must include it.
+PORTAL_ICON = "🚀"  # ← pick a fresh emoji that fits this agent's character. If you are given an emoji in the bootstrap goal, you must use it here.
 ```
 
 **Always update the portal theme** to match the agent's character for this
-goal. The default theme (`base = "dark"` only) is a placeholder — replace it
+goal. The default theme is a placeholder — replace it
 with a deliberate choice that reinforces the goal's tone.
 
 > **Skip this entire sub-step if you reached this point from migration
@@ -210,25 +204,20 @@ How to choose:
    or a warm custom palette; a security tool → Dracula or Nord; a brand-
    specific agent → a custom theme using the brand's primary color.
 2. Use the `change-portal-theme` skill at `skills/change-portal-theme/SKILL.md`
-   for the exact mechanics. It documents the option reference and the eight
-   bundled presets at `skills/developing-with-streamlit/templates/themes/`
+   for the exact mechanics. It documents the design tokens and eight presets
    (`dracula`, `github`, `minimal`, `nord`, `snowflake`, `solarized-light`,
    `spotify`, `stripe`).
-3. Edit **only** the `[theme]` block (and `[[theme.fontFaces]]` if needed) in
-   `.streamlit/config.toml`. Leave `[server]` and `[browser]` untouched.
+3. Edit **only** `app/static/theme.css`.
 4. If the goal explicitly names a brand, color, or aesthetic, honor it
    directly instead of picking a preset.
-5. `git add .streamlit/config.toml` after the edit (Step 3 covers
+5. `git add app/static/theme.css` after the edit (Step 3 covers
    git-tracking).
-
-If `[[theme.fontFaces]]` is added, the portal must be restarted for the new
-font face to load — see the `change-portal-theme` skill's checklist.
 
 ## Step 3: Execute
 
 Implement your chosen improvement:
 
-- **If modifying the portal:** edit `server.py` and/or `app/*.py`, then verify health
+- **If modifying the portal:** edit `app/main.py` and/or `app/*.py`, then verify health
 - **If adding scripts:** create in `/agent/scripts/`, make executable, test
 - **If installing packages:** update `pyproject.toml`, run `uv sync`
 - **Git-track every change:** After creating or modifying any file, immediately `git add` it:
@@ -240,7 +229,7 @@ Implement your chosen improvement:
 After making changes, verify the portal is still healthy:
 
 ```bash
-curl -s http://localhost:8081/app/_stcore/health
+curl -s http://localhost:8081/app/healthz   # expect: ok
 uv run python scripts/app_check.py
 ```
 

@@ -1,17 +1,71 @@
-"""Shared fixtures for the services test suite.
+"""Shared fixtures for the services, scripts and portal test suites.
 
-Every fixture here aims at the same goal: redirect the production-only
-``/agent/...`` paths the services hard-code at module import time onto a
-``tmp_path``-rooted sandbox, so tests run on any host without touching real
-state.
+Two sandboxes keep tests off the live /agent tree:
+
+* Portal: ``AGENT_DIR`` points at a throwaway directory BEFORE any ``app.*``
+  module is imported (``app.shared`` reads it at import time), and ``HOME`` at an
+  empty one so the chat can never reach real Claude credentials.
+* Services/scripts: per-test fixtures redirect the ``/agent/...`` paths those
+  modules hard-code at import time onto a ``tmp_path``-rooted sandbox.
 """
 
 from __future__ import annotations
 
+import json
+import os
+import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pytest
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SANDBOX = Path(tempfile.mkdtemp(prefix="portal-test-agent-"))
+
+os.environ["AGENT_DIR"] = str(SANDBOX)
+os.environ["HOME"] = tempfile.mkdtemp(prefix="portal-test-home-")
+os.environ["PORTAL_SESSION_SECRET"] = "test-secret"
+
+for _sub in ("memory/logs", "messages", "workspace", "scripts", "web"):
+    (SANDBOX / _sub).mkdir(parents=True, exist_ok=True)
+
+# A post-bootstrap agent (cycle_number > 0) so the full portal renders, not first-run.
+(SANDBOX / "memory" / "state.json").write_text(
+    json.dumps({"cycle_number": 7, "agent_status": "idle", "services": {}})
+)
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import pytest  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Portal
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def sandbox() -> Path:
+    return SANDBOX
+
+
+@pytest.fixture
+def client():
+    """TestClient on the real ASGI app; the context manager runs the lifespan."""
+    from starlette.testclient import TestClient
+
+    import server
+
+    with TestClient(server.asgi) as c:
+        yield c
+
+
+@pytest.fixture
+def server_errors(sandbox):
+    """Path to the sandbox server_errors.json, reset before the test."""
+    path = sandbox / "memory" / "server_errors.json"
+    path.write_text("[]")
+    return path
+
 
 # ---------------------------------------------------------------------------
 # Filesystem sandbox

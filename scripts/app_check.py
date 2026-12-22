@@ -1,40 +1,89 @@
 #!/usr/bin/env python3
-"""Headless AppTest render check for server.py + commands_tab form.
+"""Headless render check for the FastHTML portal (server.py → app/main.py).
 
-Uses Streamlit's built-in AppTest framework to do a full headless render,
-catching syntax errors, missing imports, and runtime exceptions that the
-/_stcore/health endpoint misses.
+Imports the portal in-process and drives it with Starlette's TestClient,
+catching syntax errors, missing imports and runtime exceptions that the
+/app/healthz liveness endpoint misses.
 
-Two checks are performed:
-  1. server.py renders without exceptions.
-  2. commands_tab form accepts a submission
-     without exceptions, and the submitted content actually lands in
-     messages/inbox.json. The check runs entirely against a tmp sandbox
-     (app.shared paths are monkey-patched), so no cleanup is needed —
-     the sandbox is discarded on exit.
+Checks performed:
+  1. server_render — the full page, every tab body and every lazily loaded
+     fragment they reference (elements with an ``hx-get`` triggered on ``load``,
+     or lazy expanders opened on ``toggle``), recursively. A tab, route or
+     section that crashes is rendered by the portal's crash isolation as an
+     inline error box (``<div class="tab-error">``); any such box is a failure.
+  2. commands_tab_form — submits the Command Center form and verifies that the
+     content actually lands in messages/inbox.json.
+  3. server_errors — reports crashes already logged in the real
+     memory/server_errors.json (informational; does not change the exit code).
+
+The portal runs against a tmp sandbox holding a copy of the agent's JSON state,
+so real data is rendered but real state is never touched.
 
 Exit codes:
-  0 = OK (both checks passed)
-  1 = FAIL (a check raised an exception)
-  2 = TIMEOUT (render did not complete in time)
-  3 = AppTest unavailable (Streamlit version too old or import error)
+  0 = OK (render + form checks passed)
+  1 = FAIL (import error, non-200 response, error box, or form not queued)
+  2 = TIMEOUT (checks did not complete in time)
+  3 = Render check unavailable (FastHTML / Starlette test client not importable)
 """
 
 import json
 import os
+import shutil
+import signal
 import sys
 import tempfile
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urljoin
 
-# The check always runs in a tmp sandbox — app.shared's "/agent"-rooted
-# constants are monkey-patched at runtime (mirroring test/conftest.py).
 REPO_ROOT = Path(__file__).resolve().parent.parent
+AGENT_DIR = Path(os.environ.get("AGENT_DIR", "/agent"))
+RESULT_PATH = AGENT_DIR / "memory" / "app_check_result.json"
+RENDER_TIMEOUT_S = 30
+# Opening tag of the crash box emitted by app/main.py:error_box() and
+# app/ui.py:guard(). Match markup, not prose: chat, journal and goal text can
+# contain any phrase (and all user text is HTML-escaped by the portal).
+ERROR_MARKER = '<div class="tab-error"'
+BASE_URL = "/app/"
+# Lazy fragments NOT fetched: chat/* would open a real Claude session;
+# email/* logs into the configured IMAP server (external network I/O).
+SKIP_FRAGMENT_PREFIXES = ("chat/", "email/")
 
-# Populated by main() once the sandbox is created.
-AGENT_DIR: Path = Path("/")
-RESULT_PATH: Path = Path("/")
-INBOX_PATH: Path = Path("/")
+
+class _LazyFragmentParser(HTMLParser):
+    """Collect hx-get URLs of elements that load on their own (no user input)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        url, trig = a.get("hx-get"), (a.get("hx-trigger") or "")
+        if not url:
+            return
+        words = trig.replace(",", " ").split()
+        if "load" in words or trig.startswith("toggle once"):
+            self.urls.append(url)
+
+
+def lazy_fragment_urls(page_html: str) -> list[str]:
+    """Absolute paths of the lazily loaded fragments referenced by a page."""
+    parser = _LazyFragmentParser()
+    try:
+        parser.feed(page_html)
+    except Exception:
+        return []
+    out = []
+    for url in parser.urls:
+        rel = url.split("#", 1)[0]
+        if rel.startswith("/") or "://" in rel:
+            continue  # portal convention: client URLs are relative to /app/
+        if rel.startswith(SKIP_FRAGMENT_PREFIXES):
+            continue
+        out.append(urljoin(BASE_URL, rel))
+    return out
 
 
 def write_result(
@@ -46,321 +95,210 @@ def write_result(
     """Atomically write result JSON when --json flag is passed."""
     if "--json" not in sys.argv:
         return
-
-    result = {
+    RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
         "status": status,
         "detail": detail,
         "exceptions": exceptions or [],
         "checks": checks or {},
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = RESULT_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, indent=2))
+    tmp.write_text(json.dumps(payload, indent=2))
     tmp.rename(RESULT_PATH)
 
 
 def _make_sandbox() -> Path:
-    """Create a tmp dir mirroring the /agent layout app/shared expects."""
+    """Create a tmp dir mirroring /agent, seeded with a copy of its state files."""
     sandbox = Path(tempfile.mkdtemp(prefix="app-check-sandbox-"))
-    for sub in (
-        "memory",
-        "memory/logs",
-        "memory/heartbeats",
-        "messages",
-        "messages/external",
-        "scripts",
-        "web",
-        "workspace",
-        "workspace/upload",
-        "workspace/telegram",
-        "workspace/whatsapp",
-    ):
+    for sub in ("memory/logs", "messages", "scripts", "web", "workspace"):
         (sandbox / sub).mkdir(parents=True, exist_ok=True)
+    for pattern in (
+        "memory/*.json",
+        "memory/*.duckdb",
+        "messages/*.json",
+        "memory/chat/*/*.json",
+    ):
+        for src in AGENT_DIR.glob(pattern):
+            dst = sandbox / src.relative_to(AGENT_DIR)
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            except OSError as e:
+                print(f"[app-check] could not copy {src}: {e}")
     return sandbox
 
 
-def _patch_agent_paths(sandbox: Path) -> None:
-    """Rebind every "/agent"-rooted constant in app.shared to *sandbox*.
+class _Timeout(Exception):
+    pass
 
-    This mirrors test/conftest.py's `patch_shared_paths` fixture: we mutate
-    module attributes so that any later `from app.shared import X` reads the
-    new value. It MUST run before app.data.* (which captures these names at
-    import time) is imported. Streamlit's AppTest exec'ing server.py is what
-    triggers those imports — so we patch right after importing app.shared.
-    """
-    import app.shared as shared
 
-    base = str(sandbox)
-    shared.AGENT_DIR = base
-    shared.MEMORY_DIR = f"{base}/memory"
-    shared.LOGS_DIR = f"{base}/memory/logs"
-    shared.MESSAGES_DIR = f"{base}/messages"
-    shared.SCRIPTS_DIR = f"{base}/scripts"
-    shared.GOALS_PATH = f"{base}/memory/goal.json"
-    shared.PORTAL_AUDIT_LOG_PATH = f"{base}/memory/logs/portal_commands.log"
-    shared.ERROR_LOG_PATH = f"{base}/memory/server_errors.json"
-    shared.PORTAL_CONFIG_PATH = f"{base}/memory/portal_config.json"
-    # Redirect the unified chat-layout root so app.chat reads/writes
-    # under the sandbox tree. `services.shared` is bare-name imported
-    # via app/chat.py's sys.path bootstrap, so the module shows up as
-    # plain `shared` here too.
-    try:
-        from pathlib import Path as _Path
+def _on_alarm(signum, frame):
+    raise _Timeout(f"checks did not complete within {RENDER_TIMEOUT_S}s")
 
-        import shared as _services_shared  # noqa: F401  (services/shared.py)
 
-        _services_shared.CHAT_DIR = _Path(f"{base}/memory/chat")
-        _services_shared.CHAT_MIGRATION_SENTINEL = (
-            _services_shared.CHAT_DIR / ".migration_done"
-        )
-    except Exception:
-        pass
-    shared.SCHEDULED_TASKS_PATH = os.path.join(
-        shared.MEMORY_DIR, "scheduled_tasks.json"
-    )
+def check_server_render(client, portal_main) -> list[str]:
+    """Fetch every page, tab and lazy fragment. Returns the list of problems."""
+    failures = []
+    # Modules that failed to import/register at startup
+    for name, tb in sorted(portal_main._LOAD_ERRORS.items()):
+        last = tb.strip().splitlines()[-1] if tb.strip() else "load error"
+        failures.append(f"module app.{name}: {last}")
 
-    # _startup_check() iterates these module-level structures — they were
-    # snapshotted with the old "/agent" prefix at import time, so rebuild.
-    shared._CRITICAL_DIRS = [
-        shared.MEMORY_DIR,
-        shared.LOGS_DIR,
-        shared.MESSAGES_DIR,
-        f"{base}/web",
-        f"{base}/workspace",
+    pages = ["/app/healthz", "/app/"] + [
+        f"/app/tab/{t[4]}" for t in portal_main.TAB_REGISTRY
     ]
-    shared._CRITICAL_FILES = {
-        f"{shared.MEMORY_DIR}/state.json": dict(shared.STATE_DEFAULTS),
-        f"{shared.MEMORY_DIR}/cycles.json": [],
-        shared.GOALS_PATH: [],
-        shared.ERROR_LOG_PATH: [],
-        f"{shared.MESSAGES_DIR}/inbox.json": [],
-        f"{shared.MESSAGES_DIR}/outbox.json": [],
-        f"{shared.MEMORY_DIR}/journal.json": [],
-    }
+    seen = set(pages)
+    fragments: list[str] = []
+    queue = list(pages)
+    while queue:
+        path = queue.pop(0)
+        resp = client.get(path)
+        if resp.status_code != 200:
+            failures.append(f"GET {path} → HTTP {resp.status_code}")
+            continue
+        if ERROR_MARKER in resp.text:
+            failures.append(f"GET {path} → rendered an error box")
+        elif path.endswith("/healthz") and resp.text.strip() != "ok":
+            failures.append(f"GET {path} → {resp.text.strip()[:80]!r}")
+        for frag in lazy_fragment_urls(resp.text):
+            if frag not in seen:
+                seen.add(frag)
+                fragments.append(frag)
+                queue.append(frag)
+    if "--verbose" in sys.argv or "-v" in sys.argv:
+        print(f"[app-check] fetched {len(fragments)} lazy fragment(s):")
+        for frag in fragments:
+            print(f"  {frag}")
+    return failures
 
 
-def _collect_exceptions(at) -> list[str]:
-    out = []
-    for exc in at.exception:
-        out.append(str(exc.value) if hasattr(exc, "value") else str(exc))
-    return out
-
-
-def check_server_render(AppTest) -> tuple[str, str, list[str]]:
-    """Render server.py headlessly. Returns (status, detail, exceptions)."""
-    try:
-        at = AppTest.from_file("server.py", default_timeout=30)
-        at.run()
-    except TimeoutError as e:
-        return "timeout", f"server.py render timed out: {e}", []
-    except Exception as e:
-        return "fail", f"AppTest.run() raised: {type(e).__name__}: {e}", [str(e)]
-
-    if at.exception:
-        excs = _collect_exceptions(at)
-        return "fail", "; ".join(excs[:3]), excs
-    return "ok", "", []
-
-
-def check_commands_tab_form(AppTest) -> tuple[str, str, list[str], str]:
-    """Render commands_tab and submit the Queue Command form.
-
-    Returns (status, detail, exceptions, test_content). test_content is the
-    unique sentinel used so the caller can clean up the inbox afterwards.
-    """
-    test_content = (
+def check_commands_tab_form(client, inbox_path: Path) -> list[str]:
+    """Submit the Command Center form; the content must reach the sandbox inbox."""
+    content = (
         f"[app-check] form submission test {datetime.now(timezone.utc).isoformat()}"
     )
-    # Minimal harness: render only the commands tab so the test isolates that
-    # module from the rest of the portal (header, other tabs, autorefresh).
-    harness = "from app import commands_tab\ncommands_tab.render()\n"
-
-    try:
-        at = AppTest.from_string(harness, default_timeout=30)
-        at.run()
-    except TimeoutError as e:
-        return "timeout", f"commands_tab render timed out: {e}", [], test_content
-    except Exception as e:
-        return (
-            "fail",
-            f"commands_tab AppTest.run() raised: {type(e).__name__}: {e}",
-            [str(e)],
-            test_content,
-        )
-
-    if at.exception:
-        excs = _collect_exceptions(at)
-        return "fail", "initial render: " + "; ".join(excs[:3]), excs, test_content
-
-    # AppTest (Streamlit 1.57) flattens form widgets into the top-level
-    # collections — there is no `at.form()` accessor. Drive the form by
-    # filling its sole text_area and clicking the "Send" submit button.
-    if not at.text_area:
-        return (
-            "fail",
-            "commands_tab: no text_area widget found (form missing?)",
-            [],
-            test_content,
-        )
-    try:
-        at.text_area[0].set_value(test_content)
-        send_btn = next((b for b in at.button if b.label == "Send"), None)
-        if send_btn is None:
-            return (
-                "fail",
-                "commands_tab: 'Send' submit button not found",
-                [],
-                test_content,
-            )
-        send_btn.click()
-        at.run()
-    except Exception as e:
-        return (
-            "fail",
-            f"commands_tab submit raised: {type(e).__name__}: {e}",
-            [str(e)],
-            test_content,
-        )
-
-    if at.exception:
-        excs = _collect_exceptions(at)
-        return "fail", "after submit: " + "; ".join(excs[:3]), excs, test_content
-
-    # Verify the message actually landed in inbox.json — proves the full
-    # form → queue_to_inbox → disk write path works, not just rendering.
-    try:
-        if not INBOX_PATH.exists():
-            return (
-                "fail",
-                f"commands_tab: {INBOX_PATH} was not created by submission",
-                [],
-                test_content,
-            )
-        inbox = json.loads(INBOX_PATH.read_text())
-        if not any(m.get("content") == test_content for m in inbox):
-            return (
-                "fail",
-                "commands_tab: submitted content not found in inbox.json",
-                [],
-                test_content,
-            )
-    except Exception as e:
-        return (
-            "fail",
-            f"commands_tab: inbox.json verify failed: {e}",
-            [str(e)],
-            test_content,
-        )
-
-    return "ok", "", [], test_content
+    resp = client.post(
+        "/app/commands/send",
+        data={"cmd_type": "message", "content": content, "priority": "3"},
+    )
+    if resp.status_code != 200:
+        return [f"commands_tab: form submission → HTTP {resp.status_code}"]
+    if ERROR_MARKER in resp.text:
+        return ["commands_tab: form submission rendered an error box"]
+    if not inbox_path.exists():
+        return ["commands_tab: inbox.json was not created by the submission"]
+    if not any(m.get("content") == content for m in json.loads(inbox_path.read_text())):
+        return ["commands_tab: submitted content not found in inbox.json"]
+    return []
 
 
 def check_server_errors() -> tuple[str, str, list[dict]]:
-    """Check the real memory/server_errors.json for server crash errors and deduplicate them."""
-    real_errors_path = REPO_ROOT / "memory" / "server_errors.json"
-    if not real_errors_path.exists():
+    """Read the real memory/server_errors.json and deduplicate its entries."""
+    path = AGENT_DIR / "memory" / "server_errors.json"
+    if not path.exists():
         return "ok", "", []
-
     try:
-        errors = json.loads(real_errors_path.read_text())
+        errors = json.loads(path.read_text())
     except Exception as e:
         return "fail", f"Failed to read server errors: {e}", []
-
-    if not isinstance(errors, list) or not errors:
+    if not isinstance(errors, list):
         return "ok", "", []
 
-    # Deduplicate errors
-    unique_errors = {}
+    unique = {}
     for err in errors:
-        if not isinstance(err, dict):
-            continue
-        sig = (err.get("tab") or err.get("method"), err.get("error"))
-        unique_errors[sig] = err
+        if isinstance(err, dict):
+            unique[(err.get("tab") or err.get("method"), err.get("error"))] = err
+    if not unique:
+        return "ok", "", []
+    return "warn", f"Found {len(unique)} unique server errors", list(unique.values())
 
-    deduped_errors = list(unique_errors.values())
 
+def _run_checks(sandbox: Path) -> tuple[list[str], list[str]]:
+    """Import the portal and run checks 1 and 2 against ``sandbox``."""
+    # app.shared, services/shared.py and metrics_db.py read AGENT_DIR at import
+    # time, so it must point at the sandbox before the portal is imported.
+    os.environ["AGENT_DIR"] = str(sandbox)
+    os.chdir(REPO_ROOT)
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+
+    from starlette.testclient import TestClient
+
+    try:
+        import server
+        from app import main as portal_main
+    except _Timeout:
+        raise
+    except Exception as e:
+        return [f"Portal import raised: {type(e).__name__}: {e}"], []
+
+    client = TestClient(server.asgi)
     return (
-        "warn" if deduped_errors else "ok",
-        f"Found {len(deduped_errors)} unique server errors",
-        deduped_errors,
+        check_server_render(client, portal_main),
+        check_commands_tab_form(client, sandbox / "messages" / "inbox.json"),
     )
 
 
 def main() -> int:
     try:
-        from streamlit.testing.v1 import AppTest
-    except ImportError as e:
-        msg = f"AppTest unavailable: {e}"
+        import fasthtml  # noqa: F401
+        from starlette.testclient import TestClient  # noqa: F401
+    except (ImportError, RuntimeError) as e:
+        msg = f"Render check unavailable: {e}"
         print(f"[app-check] SKIP — {msg}")
         write_result("skip", msg)
         return 3
 
-    global AGENT_DIR, RESULT_PATH, INBOX_PATH
-
-    # Always run against a tmp sandbox so the check never touches real agent
-    # state. app.shared paths are monkey-patched onto the sandbox; chdir to
-    # the repo root so AppTest.from_file("server.py") resolves. The sandbox
-    # is discarded when this process exits — no cleanup needed.
-    AGENT_DIR = _make_sandbox()
-    _patch_agent_paths(AGENT_DIR)
-    os.chdir(str(REPO_ROOT))
-    print(f"[app-check] sandbox: {AGENT_DIR}")
-
-    RESULT_PATH = AGENT_DIR / "memory" / "app_check_result.json"
-    INBOX_PATH = AGENT_DIR / "messages" / "inbox.json"
-
-    # ── Check 1: server.py full render ────────────────────────
-    server_status, server_detail, server_excs = check_server_render(AppTest)
-
-    # ── Check 2: commands_tab form submission (verifies the message
-    #            lands in the sandbox's messages/inbox.json).
-    form_status, form_detail, form_excs, _ = check_commands_tab_form(AppTest)
-
-    # ── Check 3: Real server errors (memory/server_errors.json) ──
-    server_errors_status, server_errors_detail, server_errors = check_server_errors()
+    err_status, err_detail, server_errors = check_server_errors()
     if server_errors:
         print("\n[app-check] Server Errors (Deduplicated):")
         for i, err in enumerate(server_errors, 1):
             tab = err.get("tab") or err.get("method") or "Unknown"
             ts = str(err.get("timestamp", ""))[:19].replace("T", " ")
-            error_msg = str(err.get("error", ""))
-            print(f"  {i}. [{ts}] Tab: {tab} — {error_msg}")
+            print(f"  {i}. [{ts}] Tab: {tab} — {err.get('error', '')}")
         print()
 
+    sandbox = _make_sandbox()
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(RENDER_TIMEOUT_S)
+    try:
+        render_failures, form_failures = _run_checks(sandbox)
+    except _Timeout as e:
+        print(f"[app-check] TIMEOUT — {e}")
+        write_result("timeout", str(e))
+        return 2
+    except Exception as e:
+        msg = f"Render raised: {type(e).__name__}: {e}"
+        print(f"[app-check] FAIL — {msg}")
+        write_result("fail", msg, [str(e)])
+        return 1
+    finally:
+        signal.alarm(0)
+        shutil.rmtree(sandbox, ignore_errors=True)
+
     checks = {
-        "server_render": {"status": server_status, "detail": server_detail},
-        "commands_tab_form": {"status": form_status, "detail": form_detail},
-        "server_errors": {
-            "status": server_errors_status,
-            "detail": server_errors_detail,
-            "errors": server_errors,
-        },
+        name: {"status": "fail" if fails else "ok", "detail": "; ".join(fails[:3])}
+        for name, fails in (
+            ("server_render", render_failures),
+            ("commands_tab_form", form_failures),
+        )
+    }
+    checks["server_errors"] = {
+        "status": err_status,
+        "detail": err_detail,
+        "errors": server_errors,
     }
 
-    # Aggregate result: timeout > fail > ok.
-    statuses = [server_status, form_status]
-    if "timeout" in statuses:
-        overall = "timeout"
-        rc = 2
-    elif "fail" in statuses:
-        overall = "fail"
-        rc = 1
-    else:
-        overall = "ok"
-        rc = 0
-
-    if overall == "ok":
-        print("[app-check] OK — server render + commands_tab form")
-        write_result("ok", checks=checks)
-    else:
-        merged = "; ".join(d for d in (server_detail, form_detail) if d)
-        all_excs = server_excs + form_excs
-        label = "TIMEOUT" if overall == "timeout" else "FAIL"
-        print(f"[app-check] {label} — {merged}")
-        write_result(overall, merged, all_excs, checks=checks)
-
-    return rc
+    failures = render_failures + form_failures
+    if failures:
+        detail = "; ".join(failures[:3])
+        print(f"[app-check] FAIL — {len(failures)} problem(s): {detail}")
+        write_result("fail", detail, failures, checks)
+        return 1
+    print("[app-check] OK — server render + commands_tab form")
+    write_result("ok", checks=checks)
+    return 0
 
 
 if __name__ == "__main__":

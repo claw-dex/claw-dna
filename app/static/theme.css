@@ -1,0 +1,5 @@
+/* Portal theme overrides — loaded after style.css.
+   Redefine design tokens here (see skills/change-portal-theme/SKILL.md);
+   leave style.css alone so DNA updates merge cleanly. */
+:root {
+}

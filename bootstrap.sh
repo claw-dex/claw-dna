@@ -2,7 +2,7 @@
 # ══════════════════════════════════════════════════════════════
 #  bootstrap.sh — Agent process manager & entrypoint (v1)
 #
-#  Manages 2 services: Caddy (gateway) and Streamlit (dashboard).
+#  Manages 2 services: Caddy (gateway) and the FastHTML portal (uvicorn).
 #
 #  First run:  Starts Caddy (lightweight), polls for auth
 #  Auth:       docker exec -it $CONTAINER_NAME /agent/agent.sh --auth-status
@@ -59,16 +59,25 @@ is_authenticated() {
 # ── Service management functions ──────────────────────────────
 
 CADDY_PID=""
-STREAMLIT_PID=""
+PORTAL_PID=""
 REAPPLY_PID=""
 
 # Kill any stale processes holding a port before restarting a service.
 # This prevents "port not available" loops when the wrapper PID (uv) exits
-# but its child (the actual streamlit process) keeps the port open.
-kill_stale_streamlit() {
+# but its child (the actual uvicorn portal process) keeps the port open.
+# The pattern includes the port so it only matches the production portal
+# (not e.g. a test server on another port that also runs server:asgi).
+PORTAL_PATTERN="uvicorn server:asgi --host 0.0.0.0 --port 8081"
+PORTAL_HEALTH_URL="http://localhost:8081/app/healthz"
+PORTAL_FAILS=0
+kill_stale_portal() {
     local pids
-    pids=$(pgrep -f "streamlit.*server\.py" 2>/dev/null || true)
+    pids=$(pgrep -f "$PORTAL_PATTERN" 2>/dev/null || true)
     if [ -n "$pids" ]; then
+        # With --reload, the server runs in a worker spawned by the uvicorn
+        # reloader whose command line doesn't match the pattern — kill the
+        # children too so a hung worker can't keep port 8081 bound.
+        for pid in $pids; do pkill -P "$pid" 2>/dev/null || true; done
         echo "$pids" | xargs -r kill 2>/dev/null || true
         sleep 1
     fi
@@ -96,11 +105,15 @@ reload_caddy_production() {
     }
 }
 
-start_streamlit() {
-    kill_stale_streamlit
-    echo -e "${DIM}[$(date -Is)] Starting Streamlit on port 8081...${NC}"
-    cd /agent && uv run streamlit run server.py --server.baseUrlPath /app/ --server.enableCORS=false --server.enableXsrfProtection=false &
-    STREAMLIT_PID=$!
+start_portal() {
+    kill_stale_portal
+    echo -e "${DIM}[$(date -Is)] Starting portal (FastHTML/uvicorn) on port 8081...${NC}"
+    # Portal is mounted at /app/ inside the app (see app/main.py); --reload
+    # hot-reloads on any .py change under app/ (the shell + all tab modules).
+    cd /agent && uv run uvicorn server:asgi --host 0.0.0.0 --port 8081 \
+        --reload --reload-dir /agent/app --proxy-headers --forwarded-allow-ips '*' &
+    PORTAL_PID=$!
+    PORTAL_FAILS=0
 }
 
 _reapply_portal_auth() {
@@ -127,31 +140,40 @@ start_services() {
     else
         start_caddy
     fi
-    start_streamlit
-    # Delay portal-auth reapply until after Streamlit is up to avoid CPU contention
+    start_portal
+    # Delay portal-auth reapply until after the portal is up to avoid CPU contention
     {
-        sleep 4  # give Streamlit time to start
+        sleep 4  # give the portal time to start
         _reapply_portal_auth
     } &
     REAPPLY_PID=$!
-    echo -e "${DIM}[$(date -Is)] All services started (Caddy=$CADDY_PID, Streamlit=$STREAMLIT_PID)${NC}"
+    echo -e "${DIM}[$(date -Is)] All services started (Caddy=$CADDY_PID, Portal=$PORTAL_PID)${NC}"
 }
 
 cleanup() {
     echo -e "\n${DIM}[$(date -Is)] Shutting down services...${NC}"
-    kill $CADDY_PID $STREAMLIT_PID $REAPPLY_PID 2>/dev/null
-    # Also kill any child processes (uv spawns streamlit as a child)
-    kill_stale_streamlit
+    kill $CADDY_PID $PORTAL_PID $REAPPLY_PID 2>/dev/null
+    # Also kill any child processes (uv spawns uvicorn as a child)
+    kill_stale_portal
     wait
     exit 0
 }
 
 trap cleanup SIGTERM SIGINT
 
-# Check if Streamlit is actually alive (not just the uv wrapper PID).
-# uv exits after spawning streamlit, so we check for the real process.
-is_streamlit_alive() {
-    pgrep -f "streamlit.*server\.py" >/dev/null 2>&1
+# Check if the portal is actually alive (not just the uv wrapper PID).
+# uv exits after spawning uvicorn, so we check for the real process — and,
+# because the uvicorn reloader parent keeps running (and port 8081 bound)
+# even if its worker dies or hangs, also probe the health endpoint. Allow
+# up to 3 consecutive failed probes (~30s) to ride out startup and reloads.
+is_portal_alive() {
+    pgrep -f "$PORTAL_PATTERN" >/dev/null 2>&1 || return 1
+    if [ "$(curl -s --max-time 5 "$PORTAL_HEALTH_URL" 2>/dev/null)" = "ok" ]; then
+        PORTAL_FAILS=0
+        return 0
+    fi
+    PORTAL_FAILS=$((PORTAL_FAILS + 1))
+    [ "$PORTAL_FAILS" -lt 3 ]
 }
 
 watchdog_loop() {
@@ -164,9 +186,9 @@ watchdog_loop() {
             start_caddy
             _reapply_portal_auth &
         fi
-        if ! is_streamlit_alive; then
-            warn "Streamlit crashed — restarting..."
-            start_streamlit
+        if ! is_portal_alive; then
+            warn "Portal crashed — restarting..."
+            start_portal
         fi
     done
 }
@@ -256,7 +278,7 @@ else
     echo -e "  ${YELLOW}╚═══════════════════════════════════════════════════════╝${NC}"
     echo ""
     echo -e "  ${DIM}Starting Caddy gateway while waiting for auth...${NC}"
-    echo -e "  ${DIM}(lightweight — Streamlit starts after authentication)${NC}"
+    echo -e "  ${DIM}(lightweight — the portal starts after authentication)${NC}"
     echo ""
 
     # Render setup.html with the current container name so the shown
@@ -342,7 +364,7 @@ echo -e "     ${BOLD}docker commit ${CONTAINER_NAME} ${CONTAINER_NAME}:authentic
 echo ""
 echo -e "  ${CYAN}3.${NC} Open the portal and enter your first goal:"
 echo -e "     ${BOLD}http://localhost:8080/app/${NC}"
-echo -e "     ${DIM}The Streamlit UI will trigger the first heartbeat automatically.${NC}"
+echo -e "     ${DIM}The portal will trigger the first heartbeat automatically.${NC}"
 echo ""
 echo -e "  ${CYAN}4.${NC} Or start the orchestrator:"
 echo -e "     ${BOLD}./orchestrator.sh${NC}"

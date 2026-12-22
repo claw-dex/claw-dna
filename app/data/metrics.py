@@ -52,7 +52,7 @@ def _metrics_db():
     """Import the collector lazily — it is a script, not part of the app package.
 
     Returns None if it cannot be imported, so a broken deployment degrades to an
-    empty Overview rather than raising out of a Streamlit render.
+    empty Overview rather than raising out of a portal render.
     """
     try:
         from scripts import metrics_db
@@ -91,7 +91,7 @@ def _db_mtime():
 def _ensure_db():
     """Cold start: build the database if it is missing or has a stale schema.
 
-    Caller must hold _CONN_LOCK: this runs the full ETL, and two Streamlit
+    Caller must hold _CONN_LOCK: this runs the full ETL, and two portal
     threads entering together would have the collector build over itself.
     A persistently failing build is retried at most every _BUILD_RETRY_SECONDS.
     """
@@ -192,7 +192,7 @@ def _query(key, sql, params=(), default=None):
     The whole sequence — resolve the connection, check the cache, execute —
     runs under _CONN_LOCK. Holding it throughout is what makes the result
     consistent with the connection it came from: the collector swaps the file
-    out from under the portal while several Streamlit threads render, and doing
+    out from under the portal while several portal threads render, and doing
     any of these steps outside the lock lets one thread execute on a connection
     another has just closed (which would silently render an empty dashboard).
 

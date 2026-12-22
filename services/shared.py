@@ -48,7 +48,9 @@ def _timed_flock(lock_f, timeout: float = _FLOCK_TIMEOUT):
 
 
 # --- Canonical paths ---
-MESSAGES_DIR = Path("/agent/messages")
+# AGENT_DIR can be overridden (e.g. to a sandbox copy), as in app/shared.py.
+_AGENT_DIR = Path(os.environ.get("AGENT_DIR", "/agent"))
+MESSAGES_DIR = _AGENT_DIR / "messages"
 INBOX_FILE = MESSAGES_DIR / "inbox.json"
 # Unified per-surface chat layout. Both the portal (name="main") and every
 # internal-agent (name=<agent name>) keep their chat history, the
@@ -58,7 +60,7 @@ INBOX_FILE = MESSAGES_DIR / "inbox.json"
 # Inbox files (inbox.json, inbox_history.json) are unrelated to chat and
 # stay under /agent/messages/internal/<name>/ — they are not touched by
 # the chat-path helpers below.
-CHAT_DIR = Path("/agent/memory/chat")
+CHAT_DIR = _AGENT_DIR / "memory" / "chat"
 # Sentinel file written once after `migrate_chat_layout` succeeds so the
 # migrator does not re-walk the legacy paths on every process restart.
 CHAT_MIGRATION_SENTINEL = CHAT_DIR / ".migration_done"
@@ -361,7 +363,7 @@ def locked_json_rw(fn, *, json_file: Path, default=None) -> bool:
 
 
 # --- Canonical paths (service errors) ---
-SERVER_ERRORS_FILE = Path("/agent/memory/server_errors.json")
+SERVER_ERRORS_FILE = _AGENT_DIR / "memory" / "server_errors.json"
 _MAX_SERVICE_ERRORS = 50
 
 
@@ -702,9 +704,9 @@ def save_session_id(name: str, sid: str) -> None:
 
 def migrate_chat_layout(
     *,
-    legacy_memory_dir: Path = Path("/agent/memory"),
-    legacy_messages_internal: Path = Path("/agent/messages/internal"),
-    legacy_sessions_dir: Path = Path("/agent/memory/sessions/internal"),
+    legacy_memory_dir: Path = _AGENT_DIR / "memory",
+    legacy_messages_internal: Path = _AGENT_DIR / "messages" / "internal",
+    legacy_sessions_dir: Path = _AGENT_DIR / "memory" / "sessions" / "internal",
 ) -> dict:
     """Move legacy chat files into the unified `/agent/memory/chat/` layout.
 
