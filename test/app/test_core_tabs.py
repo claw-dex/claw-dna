@@ -833,3 +833,27 @@ class TestEmail:
         assert "Connected" in r.text and SECRET not in r.text
         r = _post(client, "email/remove-cred")
         assert "Connect a mailbox" in r.text and mail.named("delete")
+
+
+def test_token_usage_lists_each_day(client, monkeypatch):
+    from app import system_tab
+
+    totals = dict.fromkeys(
+        (
+            "total_tokens",
+            "output_tokens",
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "requests",
+        ),
+        1500,
+    )
+    totals |= {"available": True, "transcripts": 1, "models": [], "pending": 0}
+    day = {"day": f"2026-05-01{XSS}", "requests": 17, "cycles": 3, "total_tokens": 1500}
+    monkeypatch.setattr(system_tab, "load_usage_totals", lambda: totals)
+    monkeypatch.setattr(system_tab, "load_usage_daily", lambda limit=14: [day])
+    html = client.get("/app/system/sec/usage").text
+    assert ERROR_BOX not in html and RAW_XSS not in html
+    table = html[html.index("<table") : html.index("</table>")]
+    assert "2026-05-01" in table and ">17<" in table and "1.5K" in table

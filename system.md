@@ -53,7 +53,7 @@ You may use same strategy to filter by other fields as well.
 
 - Inbox:    /agent/messages/inbox.json   (history: /agent/messages/inbox_history.json)
 - Outbox:   /agent/messages/outbox.json  (history: /agent/messages/outbox_history.json)
-- A Chat Interface: v1/app/chat.py (served via the web portal)
+- A Chat Interface: v1/app/chat.py (served via the FastHTML web portal)
 
 ### Replying to a specific user (multi-user)
 

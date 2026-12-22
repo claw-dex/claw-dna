@@ -50,7 +50,7 @@ app/
   chat.py          — Chat interface (drawer pane, persistent async Claude SDK)
   glance.py        — Quick Glance dashboard (drawer pane, Goals/Inbox/Outbox summary)
   commands_tab.py  — Command Center tab (PROTECTED — do NOT modify)
-  memory_tab.py    — Memory tab (memory overview, journal, logs, goals, .md memory files)
+  memory_tab.py    — Memory tab (memory overview, journal, logs, goals, memory files)
   system_tab.py    — System tab (health, diagnostics, metrics collector, token usage, scripts)
   services_tab.py  — Services & Cron tab (service management, scheduled tasks)
   overview_tab.py  — Overview tab (suggestions, goal performance, evolution balance, health; reads the metrics store)
@@ -197,6 +197,7 @@ Most data loading uses **mtime-based caching** (re-reads only when the source fi
 | `load_cycle_logs()` | `cycle.py` | cycle log dir mtime |
 | `load_cycle_log_content(num)` | `cycle.py` | per-file mtime (write-once after cycle ends) |
 | `load_inbox()` | `message.py` | `inbox.json` |
+| `load_inbox_history()` | `message.py` | `inbox_history.json` |
 | `load_outbox()` | `message.py` | `outbox.json` |
 | `load_outbox_history()` | `message.py` | `outbox_history.json` |
 | `load_journal(limit, offset)` | `journal.py` | `journal.json` + `journal_archive.json` (both mtimes) |
@@ -211,7 +212,6 @@ Most data loading uses **mtime-based caching** (re-reads only when the source fi
 | `read_memory_file(filename)` | `memory.py` | per-file mtime |
 | `load_workspace_files()` | `workspace.py` | workspace dir mtime |
 | `read_workspace_file(path)` | `workspace.py` | per-file mtime |
-| `search(query)` | `search.py` | multi-file mtime tuple (journal, archive, goals, cycles, history) |
 | `load_suggest()` | `suggest.py` | multi-file mtimes + workspace dir + date bucket |
 
 #### Read Functions — TTL-based (OS resources; no source file to mtime-check)
@@ -237,7 +237,7 @@ All write functions call `_cache_clear_all()` after mutation.
 |----------|---------|
 | `save_portal_config(key, value)` | Update a single key in `portal_config.json` (AtomicJSON) |
 | `queue_to_inbox(content, cmd_type, timestamp, priority)` | Append to `inbox.json` + JSONL audit-log line to `logs/portal_commands.log` (AtomicJSON, priority 1-5) |
-| `run_script(script_name, args)` | Execute whitelisted script (30s timeout, 20KB stdout cap) |
+| `run_script(script_name, args)` | Execute whitelisted script (30s timeout, 2MB stdout cap) |
 | `write_first_goal(content, timestamp)` | Write first goal to `goal.json` on bootstrap (no-op if exists) |
 | `trigger_bootstrap_heartbeat()` | Fire `heartbeat.sh` in background for bootstrap cycle |
 | `update_goal_status(goal_index, new_status)` | Update goal status by index (AtomicJSON) |

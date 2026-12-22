@@ -40,6 +40,8 @@ Every colour, font and radius in the portal (charts included) comes from the CSS
 
 Derive the tokens a preset does not list: `--surface-2`/`--surface-3` step a little further from `--bg`; `--text-2`/`--muted`/`--faint` blend `--text` toward `--bg`; `-soft` tokens are the base colour at 14% opacity; `--primary-ink` is whatever reads on `--primary`.
 
+**Emoji / title:** `PORTAL_ICON` and `PORTAL_TITLE` in `app/main.py`.
+
 ## Decision flow
 
 1. **Preset named** ("use Dracula", "make it Spotify-like") → apply its row.

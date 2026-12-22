@@ -412,13 +412,53 @@ def test_memory_goals_filter(agent, client):
     assert "Showing 1 of 2 goals" in r.text
 
 
-def test_memory_file_route_only_serves_listed_markdown(agent, client):
+def test_memory_file_route_only_serves_listed_files(agent, client):
     assert "Notes" in client.get("/app/memory/file?name=notes.md").text
-    for name in ("state.json", "../messages/inbox.json", "/etc/passwd", XSS):
-        r = client.get("/app/memory/file", params={"name": name})
-        assert "Could not read" in r.text
-        assert "agent_status" not in r.text
-        _clean(r.text)
+    assert "agent_status" in client.get("/app/memory/file?name=state.json").text
+    memory = agent / "memory"
+    (memory / "vault.kdbx").write_text("secret-bytes")
+    try:
+        for name in ("vault.kdbx", "../messages/inbox.json", "/etc/passwd", XSS):
+            r = client.get("/app/memory/file", params={"name": name})
+            assert "Could not read" in r.text
+            assert "secret-bytes" not in r.text
+            _clean(r.text)
+            raw = client.get("/app/memory/file/raw", params={"name": name})
+            assert raw.status_code == 404
+    finally:
+        (memory / "vault.kdbx").unlink()
+
+
+def test_memory_file_images_and_long_text(agent, client, monkeypatch):
+    from app import memory_tab
+
+    png, text = agent / "memory" / "a b.png", agent / "memory" / "long.txt"
+    png.write_bytes(b"\x89PNG-data")
+    text.write_text("x" * 50 + "TAIL")
+    monkeypatch.setattr(memory_tab, "MAX_FILE_CHARS", 50)
+    monkeypatch.setattr(
+        "app.data.load_memory_files", lambda: ["a b.png", "long.txt", "notes.md"]
+    )
+    try:
+        view = client.get("/app/memory/file", params={"name": "a b.png"}).text
+        assert "memory/file/raw?name=a%20b.png" in view
+        raw = client.get("/app/memory/file/raw", params={"name": "a b.png"})
+        assert raw.content == b"\x89PNG-data"
+        assert raw.headers["content-type"] == "image/png"
+        # Only images are served raw.
+        assert client.get("/app/memory/file/raw?name=notes.md").status_code == 404
+        view = client.get("/app/memory/file?name=long.txt").text
+        assert "first 50 of 54" in view and "TAIL" not in view
+    finally:
+        png.unlink()
+        text.unlink()
+
+
+def test_memory_cycle_table_is_capped(agent, client, monkeypatch):
+    from app import memory_tab
+
+    monkeypatch.setattr(memory_tab, "MAX_CYCLE_ROWS", 1)
+    assert "Last 1 of " in client.get("/app/tab/memory").text
 
 
 def test_memory_log_actions(agent, client):

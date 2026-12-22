@@ -593,6 +593,24 @@ def _sec_usage():
     daily = load_usage_daily(limit=14)
     if daily:
         out.append(_usage_chart(daily))
+        out.append(
+            ui.mini_table(
+                ["Day", "Requests", "Cycles", "Input", "Output", "Cache read", "Total"],
+                [
+                    [
+                        str(d.get("day") or ""),
+                        int(d.get("requests") or 0),
+                        int(d.get("cycles") or 0),
+                        _format_tokens(d.get("input_tokens")),
+                        _format_tokens(d.get("output_tokens")),
+                        _format_tokens(d.get("cache_read_input_tokens")),
+                        _format_tokens(d.get("total_tokens")),
+                    ]
+                    for d in daily
+                ],
+                align=["l", "r", "r", "r", "r", "r", "r"],
+            )
+        )
     return Div(*out)
 
 

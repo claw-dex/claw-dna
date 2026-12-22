@@ -7,19 +7,26 @@ selection survives actions:
   memory/log/refresh   re-read a log's stdout/stderr → that log row
   memory/goals         status filter → #mem-goals
   memory/file          file selector → #mem-file-view
+  memory/file/raw      image bytes for the file viewer
 """
 
 from __future__ import annotations
 
+import mimetypes
 import re
 from urllib.parse import quote
 
-from fasthtml.common import Code, Div, Form, Span, Strong, Style
+from fasthtml.common import Code, Div, Form, Img, Span, Strong, Style
+from starlette.responses import FileResponse, Response
 
 from app import ui
 from app.shared import _STATUS_MD_COLORS, message_source
 
 PAGE_SIZE = 20
+MAX_CYCLE_ROWS = 500  # load_cycles() includes the archive, which can be huge
+MAX_FILE_CHARS = 200_000  # shown per memory file
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+_TEXT_SUFFIXES = (".json", ".jsonl", ".txt", ".log", ".csv", ".yaml", ".yml", ".toml")
 _STATUS_ICONS = {
     "completed": "✅",
     "failed": "❌",
@@ -35,6 +42,7 @@ _CSS = Style("""
 #mem-root .mem-pager > :last-child { justify-self: end; }
 #mem-root .mem-timeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); gap: 0.5rem; }
 #mem-root .mem-hist-item { padding: 3px 0; }
+#mem-root .mem-image { max-width: 100%; border-radius: var(--radius-sm); }
 """)
 
 
@@ -318,9 +326,12 @@ def _logs(sess):
                 "Goal": str(c.get("cycle_goal") or "")[:60],
                 "Start": _ts(c.get("start")),
             }
-            for c in reversed(cycles)
+            for c in reversed(cycles[-MAX_CYCLE_ROWS:])
         ]
-        out.append(ui.expander(f"All {len(cycles)} cycles", ui.dataframe(rows)))
+        title = f"All {len(cycles)} cycles"
+        if len(cycles) > MAX_CYCLE_ROWS:
+            title = f"Last {MAX_CYCLE_ROWS} of {len(cycles)} cycles"
+        out.append(ui.expander(title, ui.dataframe(rows)))
     return Div(*out)
 
 
@@ -389,28 +400,46 @@ def _goals(sess):
 
 
 # ── Memory files ──────────────────────────────────────────────────────────
-def _markdown_files() -> list[str]:
+def _viewable_files() -> list[str]:
+    """Markdown first, then other text files and images (databases are left out)."""
     from app.data import load_memory_files
 
-    return [f for f in load_memory_files() or [] if f.endswith(".md")]
+    files = load_memory_files() or []
+    markdown = [f for f in files if f.lower().endswith(".md")]
+    return markdown + [
+        f for f in files if f.lower().endswith(_TEXT_SUFFIXES + _IMAGE_SUFFIXES)
+    ]
 
 
 def _file_view(name: str):
     from app.data import read_memory_file
 
-    content = read_memory_file(name) if name in _markdown_files() else None
+    content = read_memory_file(name) if name in _viewable_files() else None
     if content is None:
         return ui.error(f"Could not read: {name}")
+    if isinstance(content, dict):  # image marker
+        src = f"memory/file/raw?name={quote(name, safe='')}"
+        return Div(Img(src=src, alt=name, cls="mem-image"), ui.caption(name))
+    size = ui.caption(f"Size: {len(content)} chars")
+    if not name.lower().endswith(".md"):
+        body = ui.code(
+            content[:MAX_FILE_CHARS], "json" if name.endswith(".json") else "text"
+        )
+        if len(content) > MAX_FILE_CHARS:
+            size = ui.caption(
+                f"Showing the first {MAX_FILE_CHARS} of {len(content)} chars"
+            )
+        return Div(body, size)
     # Paths under /agent/ open in the Caddy file browser.
     linked = re.sub(r"(?<![A-Za-z0-9_/])/agent/", "/_/agent/", content)
-    return Div(ui.md(linked), ui.caption(f"Size: {len(content)} chars"))
+    return Div(ui.md(linked), size)
 
 
 def _memfiles(sess):
     out = [ui.subheader("Memory Files")]
-    files = _markdown_files()
+    files = _viewable_files()
     if not files:
-        out.append(ui.caption("No markdown memory files found in /agent/memory/"))
+        out.append(ui.caption("No memory files found in /agent/memory/"))
         return Div(*out)
     selected = ui.state(sess).get("mem_file_select")
     if selected not in files:
@@ -493,3 +522,13 @@ def register(rt):
     def get_file(req, sess, name: str = ""):
         ui.state(sess)["mem_file_select"] = name
         return _file_view(name)
+
+    @rt("/memory/file/raw")
+    def get_file_raw(name: str = ""):
+        from app.data import read_memory_file
+
+        content = read_memory_file(name) if name in _viewable_files() else None
+        if not isinstance(content, dict):  # only images are served raw
+            return Response("Not found", status_code=404)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        return FileResponse(content["path"], media_type=mime)

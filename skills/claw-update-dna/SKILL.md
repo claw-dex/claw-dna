@@ -166,7 +166,7 @@ When `git rebase` stops on a conflict:
 git status
 
 # 2. For each conflicted file, inspect and resolve
-#    - Read the file to see conflict markers (| `bootstrap.sh` changed | Container restart required (Step 11) — ask the user via `needs_human` |
+#    - Read the file to see conflict markers (<<<<<<< / ======= / >>>>>>>)
 #    - Edit the file to keep the correct version
 #    - Use `git show HEAD:<file>` (local) and `git show REBASE_HEAD:<file>` (remote) to compare
 
@@ -427,6 +427,7 @@ git reset --hard origin/{dna-branch-name}
 | Portal broken after pull | `bash scripts/server_restart.sh --verify` |
 | `seed/install.sh` changed | Re-run `bash seed/install.sh` to install new OS-level dependencies |
 | `pyproject.toml` changed | Run `uv sync` immediately |
+| `bootstrap.sh` changed | Container restart required (Step 11) — ask the user via `needs_human` |
 | Diverged history (force-push on remote) | `git fetch origin && git reset --hard origin/{dna-branch-name}` (destructive — confirm with user) |
 | Authentication failure on fetch | Check GitHub credentials / SSH keys — may need human intervention |
 

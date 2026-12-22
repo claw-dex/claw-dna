@@ -19,9 +19,9 @@ print_warning() { echo "  ⚠ $*"; }
 print_error()   { echo "  ✗ $*" >&2; }
 
 install_packages() {
-    # `uv sync` is the only path that respects uv.lock and the numpy<2.0 pin in
+    # `uv sync` is the only path that respects uv.lock and the constraints in
     # pyproject.toml. `uv pip install lancedb fastembed` resolves independently
-    # and would happily pull numpy>=2, breaking the rest of the environment —
+    # and can pull versions that conflict with the rest of the environment —
     # so it is deliberately not used here.
     if command -v uv >/dev/null 2>&1; then
         print_info "Syncing project dependencies from uv.lock"

@@ -372,7 +372,7 @@ CYCLE_RULES
             echo ""
             echo "The portal server process is running but a portal page or tab raised an exception during headless render,"
             echo "or there are unresolved server errors in server_errors.json."
-            echo "This means a broken import, syntax error, missing dependency, or runtime error in the portal app."
+            echo "This means a broken import, syntax error, missing dependency, or runtime error in a portal module (app/*.py)."
             echo ""
             echo "Reproduce: cd /agent && uv run python scripts/app_check.py"
             ;;

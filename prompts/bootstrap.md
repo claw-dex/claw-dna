@@ -69,7 +69,7 @@ Run the following checks and fix any issues before proceeding:
    ```bash
    uv run python scripts/app_check.py
    ```
-   This validates that `server.py` and all tab modules import correctly, render without exceptions, and can write successfully to the messages inbox.
+   This validates that `server.py`, `app/main.py` and all tab modules import correctly, render without exceptions (full page, every tab and its lazily loaded fragments), and can write successfully to the messages inbox.
 
 3. **Resolve common portal issues**:
    * **Dependency/Import Errors**: If the check reports missing packages or import errors, verify that `pyproject.toml` and `uv.lock` were restored correctly and run:
@@ -81,7 +81,7 @@ Run the following checks and fix any issues before proceeding:
      ```bash
      uv run python scripts/service_manager.py status
      ```
-     Ensure both the portal and Caddy services are running. Check portal config `/agent/memory/portal_config.json` and Caddyfile settings.
+     Ensure both the portal (uvicorn) and Caddy are running. Check portal config `/agent/memory/portal_config.json` and Caddyfile settings.
 
 Do **not** proceed to Step 0.3 or close the cycle until the web portal is healthy and passes `scripts/app_check.py`.
 
@@ -178,8 +178,9 @@ that goal. Consider:
 
 Pick ONE high-impact improvement that directly serves the goal. Do it well.
 
-**Always update the portal emoji** in `app/main.py` to one that best reflects
-the agent's character for this goal, and the title if a new one fits better:
+**Always update the portal emoji and title** in `app/main.py` to ones that best
+reflect the agent's character for this goal. Edit the two constants near the top
+of the file (the emoji is also the browser-tab icon and sidebar logo):
 
 ```python
 PORTAL_TITLE = "Autonomous AI Agent"  # ← pick a title that best reflects the agent's character. If you are given a name in the bootstrap goal, the title must include it.
