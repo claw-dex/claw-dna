@@ -126,25 +126,25 @@ When facing anti-bot measures or CAPTCHAs blocking your tasks, see `prompts/remo
 User Browser → localhost:8080 (Caddy Gateway)
                   ├── /              → /agent/web/index.html (welcome page, auto-redirects to /app/)
                   ├── /web/*         → /agent/web/* (static files from /agent/web/)
-                  ├── /_/*           → /* (file browser with directory listing of entire filesystem)
+                  ├── /_/agent/*     → /agent/* (file browser; the rest of the filesystem is not served)
                   ├── /webhook/*     → localhost:8082 (webhook receiver)
                   └── /app/*         → localhost:8081 (web portal, mounted at /app/)
 ```
 
 - Portal URL: <http://localhost:8080/app/>
 - Static Web URL: <http://localhost:8080/web/> (static files from /agent/web/)
-- File Explorer URL: <http://localhost:8080/_/> (browsable directory listing of entire filesystem)
+- File Explorer URL: <http://localhost:8080/_/agent/> (browsable directory listing of `/agent/` only)
 - Caddy admin: <http://localhost:2019/config/> (internal only)
 - Public URL: see "Public URL" section in system prompt (if configured via the `portal-config` skill)
 
 **Public directories** — the following directories are served directly by Caddy to the user's browser:
 
 - `/agent/web/` → served at `/web/` (static files from /agent/web/) and at `/` (index.html home page)
-- `/` → served at `/_/` (full directory listing of entire filesystem with download links)
+- `/agent/` → served at `/_/agent/` (directory listing with download links; `.keepass` and `.ssh` folders are blocked)
 
 Any file you place in these directories is immediately accessible to the user. Do not store secrets, credentials, or sensitive data in them.
 
-**Direct file links** — any file on the filesystem can be linked directly by path. For example, if you create `/agent/workspace/report.md`, the user can access it at `{Public URL}/_/agent/workspace/report.md`. Use this technique to share generated reports, text files, documents, downloads, or any artifact with the user. For HTML or other web assets, prefer to use the `/agent/web/` directory to share.
+**Direct file links** — any file under `/agent/` can be linked directly by path. Files elsewhere (e.g. `/tmp`, `/home/agent`) are not reachable, so copy them into `/agent/workspace/` first. For example, if you create `/agent/workspace/report.md`, the user can access it at `{Public URL}/_/agent/workspace/report.md`. Use this technique to share generated reports, text files, documents, downloads, or any artifact with the user. For HTML or other web assets, prefer to use the `/agent/web/` directory to share.
 
 ## Credential Management (KeePass)
 

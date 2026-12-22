@@ -9,16 +9,20 @@
         reverse_proxy localhost:8081
     }
 
-    # File browser for entire filesystem
-    handle /_/* {
-        @blocked_credentials path /home/agent/.keepass /home/agent/.keepass/* /home/agent/.ssh /home/agent/.ssh/*
+    # File browser, limited to /agent (nothing else on the filesystem is served)
+    redir /_/agent /_/agent/
+    handle /_/agent/* {
+        @blocked_credentials path */.keepass */.keepass/* */.ssh */.ssh/*
         respond @blocked_credentials 403
 
-        root * /
-        uri strip_prefix /_
+        root * /agent
+        uri strip_prefix /_/agent
         file_server browse {
             index .disabled
         }
+    }
+    handle /_/* {
+        respond 404
     }
 
     # Generic webhook receiver

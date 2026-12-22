@@ -112,7 +112,7 @@ def build_system_prompt(chat_history: list[dict] | None = None) -> str:
                     "For example:\n"
                     f"- Portal: {public_url}/app/\n"
                     f"- Static Web: {public_url}/web/ (static files from /agent/web/)\n"
-                    f"- File Explorer: {public_url}/_/\n"
+                    f"- File Explorer: {public_url}/_/agent/ (only files under /agent/)\n"
                     f"- Workspace files: {public_url}/_/agent/workspace/path/to/<filename>"
                 )
                 parts.append(

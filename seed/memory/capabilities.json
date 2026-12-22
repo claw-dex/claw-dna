@@ -51,7 +51,7 @@
   {
     "id": "file_browser",
     "name": "File Browser",
-    "description": "Caddy-served file browser at /_/ for browsing agent filesystem with download links",
+    "description": "Caddy-served file browser at /_/agent/ for browsing files under /agent/ with download links",
     "category": "core",
     "enabled": true
   },

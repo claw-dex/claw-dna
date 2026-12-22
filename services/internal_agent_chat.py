@@ -793,7 +793,9 @@ def _build_system_prompt(
                     "- Static Web: "
                     + public_url
                     + "/web/ (static files from /agent/web/)\n"
-                    "- File Explorer: " + public_url + "/_/\n"
+                    "- File Explorer: "
+                    + public_url
+                    + "/_/agent/ (only files under /agent/)\n"
                     "- Workspace files: "
                     + public_url
                     + "/_/agent/workspace/path/to/<filename>"

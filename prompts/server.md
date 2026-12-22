@@ -8,7 +8,7 @@
 User Browser → localhost:8080 (Caddy Gateway)
                   ├── /              → /agent/web/index.html (home page)
                   ├── /web/*         → /agent/web/* (static files from /agent/web/)
-                  ├── /_/*           → /* (file browser)
+                  ├── /_/agent/*     → /agent/* (file browser)
                   ├── /webhook/*     → localhost:8082 (webhook receiver)
                   └── /app/*         → localhost:8081 (web portal, mounted at /app/)
 
@@ -19,7 +19,7 @@ bootstrap.sh (PID 1) — process manager with watchdog
 
 | Service | Port | URL Path | Notes |
 |---------|------|----------|-------|
-| Caddy | 8080 | `/` (home), `/web/*`, `/_/*`, `/app/*` | Gateway, admin API on 2019 |
+| Caddy | 8080 | `/` (home), `/web/*`, `/_/agent/*`, `/app/*` | Gateway, admin API on 2019 |
 | Portal (uvicorn) | 8081 | `/app/` (via Caddy) | Hot-reload (`--reload`), app mounted at `/app/` |
 
 **Caddy admin API:** `http://localhost:2019/config/` (JSON API for dynamic route configuration, internal only)
