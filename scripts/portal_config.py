@@ -287,10 +287,12 @@ def _build_auth_route(username: str, password_hash: str) -> dict:
     """Build the JSON authentication route object.
 
     /webhook/* is excluded so external servers can POST without credentials.
+    /external-agent/* is excluded because that service checks a per-agent
+    secret itself, so agents never need the portal login.
     """
     return {
         "@id": "portal_auth",
-        "match": [{"not": [{"path": ["/webhook/*"]}]}],
+        "match": [{"not": [{"path": ["/webhook/*", "/external-agent/*"]}]}],
         "handle": [
             {
                 "handler": "authentication",

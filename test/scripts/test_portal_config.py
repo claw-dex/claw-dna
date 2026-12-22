@@ -161,6 +161,8 @@ def test_build_auth_route_shape():
     accounts = route["handle"][0]["providers"]["http_basic"]["accounts"]
     assert accounts[0]["username"] == "user"
     assert accounts[0]["password"] == "$2b$hash"
+    # Everything else needs the portal login.
+    assert route["match"] == [{"not": [{"path": ["/webhook/*", "/external-agent/*"]}]}]
 
 
 def test_caddy_api_url_error(monkeypatch):

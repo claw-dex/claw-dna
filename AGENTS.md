@@ -59,7 +59,7 @@ Headless daemon hosting one long-lived `claude_agent_sdk` session per registered
 
 ## External Agent API
 
-HTTP service on port **8083** (Caddy proxies `/external-agent/*` with basic auth) that lets remote agents exchange messages with the main agent via per-agent files at `/agent/messages/external/<name>/{inbox,outbox}.json`. Routes: `POST /read-inbox`, `POST /write-outbox`, `GET /ping`, `POST /upload` (≤25 MB, lands in `/agent/workspace/upload/<name>/`), `POST /update` (status/capabilities/responsibilities). Agent identity is supplied via the `X-Agent-Name` header. Registry: `/agent/memory/agents.json`. See `services/external_agent_api.py` for full route semantics.
+HTTP service on port **8083** (Caddy proxies `/external-agent/*`; portal basic auth does not apply) that lets remote agents exchange messages with the main agent via per-agent files at `/agent/messages/external/<name>/{inbox,outbox}.json`. Routes: `POST /read-inbox`, `POST /write-outbox`, `GET /ping`, `POST /upload` (≤25 MB, lands in `/agent/workspace/upload/<name>/`), `POST /update` (status/capabilities/responsibilities). Every call must send `X-Agent-Name` and `X-Agent-Secret`; the secret is checked against `secret_hash` in the registry. Registry: `/agent/memory/agents.json`. See `services/external_agent_api.py` for full route semantics.
 
 ## Scheduler Daemon
 

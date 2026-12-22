@@ -77,7 +77,7 @@ uv run python scripts/portal_config.py timezone --clear
 
 Manage basic HTTP authentication via Caddy Admin API. Credentials are stored in KeePass for persistence across Caddy restarts.
 
-When enabled, the portal requires username/password authentication via HTTP Basic Auth. Auth is automatically re-applied after Caddy restarts by `bootstrap.sh`.
+When enabled, the portal requires username/password authentication via HTTP Basic Auth. `/webhook/*` and `/external-agent/*` are excluded: webhooks are public, and the external agent API checks a per-agent secret itself. Auth is automatically re-applied after Caddy restarts by `bootstrap.sh`.
 
 **Flags:**
 

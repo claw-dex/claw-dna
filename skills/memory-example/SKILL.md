@@ -306,12 +306,13 @@ Entry:
   "responsibilities": "Run web research, source-check claims, and summarise long PDFs",
   "status": "online",
   "timeout_seconds": 1800,
-  "last_ping_at": "2026-04-30T12:34:56+00:00"
+  "last_ping_at": "2026-04-30T12:34:56+00:00",
+  "secret_hash": "<sha256 hex of the agent's API secret>"
 }
 ```
 
 - `type`: `external` (HTTP-polled) or `internal` (in-process SDK session — see internal-agent entry shape below).
-- `name`: stable identifier; matches the directory under `/agent/messages/external/<name>/` (or `/agent/messages/internal/<name>/`) and, for external agents, is sent on every API call as the `X-Agent-Name` header. Must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`. The reserved name `main` is **never** registered — it always refers to the main agent (`/agent/messages/inbox.json`).
+- `name`: stable identifier; matches the directory under `/agent/messages/external/<name>/` (or `/agent/messages/internal/<name>/`) and, for external agents, is sent on every API call as the `X-Agent-Name` header together with `X-Agent-Secret` (the entry's `secret_hash` is the SHA-256 of that secret). Must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`. The reserved name `main` is **never** registered — it always refers to the main agent (`/agent/messages/inbox.json`).
 - `inbox` / `outbox`: absolute paths to the per-agent message files. The same directory also holds `inbox_history.json` and `outbox_history.json` (archives written by the sweeper).
 - `capabilities`: list of capability objects shaped like entries in `memory/capabilities.json` (`id`, `name`, `description`, `category`, `enabled`).
 - `responsibilities`: free-text duties — write it from the perspective of "what kind of task should the main agent delegate to this agent?".

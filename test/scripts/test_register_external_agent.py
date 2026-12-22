@@ -19,18 +19,24 @@ def redirect_paths(monkeypatch, tmp_path):
     agents_file = tmp_path / "memory" / "agents.json"
     external_dir = tmp_path / "messages" / "external"
     portal_cfg = tmp_path / "memory" / "portal_config.json"
-    keepass_db = tmp_path / "keepass.kdbx"
+    vault = {}
     agents_file.parent.mkdir(parents=True, exist_ok=True)
     external_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(rea, "AGENTS_FILE", agents_file)
     monkeypatch.setattr(rea, "EXTERNAL_DIR", external_dir)
     monkeypatch.setattr(rea, "PORTAL_CONFIG_PATH", portal_cfg)
-    monkeypatch.setattr(rea, "KEEPASS_DB", keepass_db)
+    monkeypatch.setattr(rea.keepass, "get_credential", vault.get)
+
+    def store(title, username, password, **_kw):
+        vault[title] = password
+        return True
+
+    monkeypatch.setattr(rea.keepass, "store_credential", store)
     return {
         "agents": agents_file,
         "external": external_dir,
         "portal": portal_cfg,
-        "keepass": keepass_db,
+        "vault": vault,
     }
 
 
@@ -93,10 +99,6 @@ def test_load_public_url_corrupt(redirect_paths):
     redirect_paths["portal"].parent.mkdir(parents=True, exist_ok=True)
     redirect_paths["portal"].write_text("nope")
     assert rea._load_public_url() is None
-
-
-def test_load_basic_auth_no_db(redirect_paths):
-    assert rea._load_basic_auth() == (None, None)
 
 
 # ─── cmd_register ───────────────────────────────────────────────────────────
@@ -177,6 +179,84 @@ def test_cmd_register_updates_existing(redirect_paths):
     assert agents[0]["last_ping_at"] == "2024-01-01T00:00:00"  # preserved
 
 
+# ─── secrets ────────────────────────────────────────────────────────────────
+
+
+def _register(name="bot"):
+    return rea.cmd_register(
+        argparse.Namespace(
+            name=name,
+            timeout_seconds=300,
+            responsibilities="r",
+            capabilities_file=None,
+            capabilities_inline=None,
+        )
+    )
+
+
+def _agents(redirect_paths):
+    return json.loads(redirect_paths["agents"].read_text())
+
+
+def test_register_issues_secret_and_stores_only_hash(redirect_paths, capsys):
+    assert _register() == 0
+    secret = redirect_paths["vault"]["EXTERNAL_AGENT_SECRET_bot"]
+    assert len(secret) >= 32
+    assert _agents(redirect_paths)[0]["secret_hash"] == rea._hash_secret(secret)
+    assert secret not in redirect_paths["agents"].read_text()
+    assert secret not in capsys.readouterr().out
+
+
+def test_register_gives_each_agent_its_own_secret(redirect_paths):
+    _register("a")
+    _register("b")
+    assert len(set(redirect_paths["vault"].values())) == 2
+
+
+def test_reregister_keeps_secret(redirect_paths):
+    _register()
+    before = _agents(redirect_paths)[0]["secret_hash"]
+    vault = dict(redirect_paths["vault"])
+    _register()
+    assert _agents(redirect_paths)[0]["secret_hash"] == before
+    assert redirect_paths["vault"] == vault
+
+
+def test_register_prints_secret_when_keepass_fails(redirect_paths, monkeypatch, capsys):
+    monkeypatch.setattr(rea.keepass, "store_credential", lambda *a, **k: False)
+    assert _register() == 0
+    secret = capsys.readouterr().out.split("secret: ")[1].strip()
+    assert _agents(redirect_paths)[0]["secret_hash"] == rea._hash_secret(secret)
+
+
+def test_rotate_secret_replaces_secret(redirect_paths):
+    _register()
+    old = redirect_paths["vault"]["EXTERNAL_AGENT_SECRET_bot"]
+    assert rea.cmd_rotate_secret(argparse.Namespace(rotate_secret="bot")) == 0
+    new = redirect_paths["vault"]["EXTERNAL_AGENT_SECRET_bot"]
+    assert new != old
+    assert _agents(redirect_paths)[0]["secret_hash"] == rea._hash_secret(new)
+
+
+def test_rotate_secret_rejects_unknown_and_internal(redirect_paths):
+    redirect_paths["agents"].write_text(
+        json.dumps([{"name": "planner", "type": "internal"}])
+    )
+    for name in ("ghost", "planner"):
+        assert rea.cmd_rotate_secret(argparse.Namespace(rotate_secret=name)) == 1
+    assert redirect_paths["vault"] == {}
+
+
+@pytest.mark.parametrize("stored", [None, "stale"])
+def test_setup_refuses_missing_or_stale_secret(
+    redirect_paths, monkeypatch, capsys, stored
+):
+    _setup_bot(redirect_paths, monkeypatch)
+    redirect_paths["vault"]["EXTERNAL_AGENT_SECRET_bot"] = stored
+    assert rea.cmd_setup(argparse.Namespace(setup="bot")) == 1
+    assert "--rotate-secret bot" in capsys.readouterr().err
+
+
 # ─── cmd_list ───────────────────────────────────────────────────────────────
 
 
@@ -242,9 +322,11 @@ def test_cmd_setup_unknown_agent(redirect_paths, capsys):
 
 
 def _setup_bot(redirect_paths, monkeypatch):
-    redirect_paths["agents"].write_text(json.dumps([{"name": "bot"}]))
+    redirect_paths["agents"].write_text(
+        json.dumps([{"name": "bot", "secret_hash": rea._hash_secret("s3cret")}])
+    )
+    redirect_paths["vault"]["EXTERNAL_AGENT_SECRET_bot"] = "s3cret"
     monkeypatch.setattr(rea, "_load_public_url", lambda: "https://example.com")
-    monkeypatch.setattr(rea, "_load_basic_auth", lambda: ("user", "pass"))
 
 
 def test_cmd_setup_prints_instruction(redirect_paths, monkeypatch, capsys):
@@ -259,7 +341,8 @@ def test_cmd_setup_prints_instruction(redirect_paths, monkeypatch, capsys):
     assert "https://example.com/external-agent/ping" in out
     assert "https://example.com/external-agent/read-inbox" in out
     assert f"sleep {rea.DEFAULT_POLL_SECONDS}" in out
-    assert "user:pass" in out
+    assert "X-Agent-Secret: s3cret" in out
+    assert " -u " not in out
     assert not out.lstrip().startswith("```/loop")
 
 
@@ -277,7 +360,8 @@ def test_cmd_setup_loop_client(redirect_paths, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "```/loop 10m" in out
     assert "https://example.com/external-agent/ping" in out
-    assert "user:pass" in out
+    assert "X-Agent-Secret: s3cret" in out
+    assert " -u " not in out
     assert "timeout_ms" not in out
 
 
@@ -307,11 +391,11 @@ def test_cmd_setup_loop_ignores_poll_seconds(redirect_paths, monkeypatch):
 
 
 def test_setup_prompts_quote_credentials():
-    creds = "u:p'$w"
-    quoted = "'u:p'\"'\"'$w'"
+    secret = "p'$w"
+    quoted = "'X-Agent-Secret: p'\"'\"'$w'"
     base = "https://example.com/x"
-    assert f"-u {quoted}" in rea._loop_prompt("bot", base, creds)
-    assert f"-u {quoted}" in rea._monitor_prompt("bot", base, creds, 30)
+    assert f"-H {quoted}" in rea._loop_prompt("bot", base, secret)
+    assert f"-H {quoted}" in rea._monitor_prompt("bot", base, secret, 30)
 
 
 # ─── Monitor watch script ───────────────────────────────────────────────────
@@ -325,7 +409,7 @@ B2 = '{"unread": 2, "unread_ids": ["m1", "m2"]}'
 
 @pytest.mark.parametrize("shell", _SHELLS)
 def test_monitor_command_is_valid_shell(shell):
-    script = rea._monitor_command("bot", "https://example.com/x", "u:p'$w", 30)
+    script = rea._monitor_command("bot", "https://example.com/x", "p'$w", 30)
     result = subprocess.run([shell, "-n", "-c", script], capture_output=True)
     assert result.returncode == 0, result.stderr
 
@@ -363,7 +447,7 @@ def _run_monitor(tmp_path, responses, *, polls=None, shell="sh") -> list[str]:
     )
     for f in (curl, sleep):
         f.chmod(0o755)
-    script = rea._monitor_command("bot", "https://example.com/x", "u:p", 30)
+    script = rea._monitor_command("bot", "https://example.com/x", "s3cret", 30)
     result = subprocess.run(
         [shell, "-c", script],
         capture_output=True,

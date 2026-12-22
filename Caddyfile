@@ -27,7 +27,7 @@
         reverse_proxy localhost:8082
     }
 
-    # External agent API (basic auth applied here, not in the service)
+    # External agent API (the service checks a per-agent secret itself)
     handle /external-agent/* {
         uri strip_prefix /external-agent
         reverse_proxy localhost:8083

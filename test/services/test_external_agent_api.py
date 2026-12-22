@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -505,3 +508,122 @@ def test_sweep_flips_stale_agents_to_offline(patch_eaa_paths, frozen_now):
 
     on_disk = json.loads(patch_eaa_paths.AGENTS_FILE.read_text())
     assert on_disk[0]["status"] == "offline"
+
+
+# ---------------------------------------------------------------------------
+# HTTP auth (X-Agent-Name + X-Agent-Secret)
+# ---------------------------------------------------------------------------
+
+
+def _ext(name: str, secret: str, **extra) -> dict:
+    return {
+        "name": name,
+        "type": "external",
+        "status": "online",
+        "secret_hash": hashlib.sha256(secret.encode()).hexdigest(),
+        **extra,
+    }
+
+
+@pytest.fixture
+def api(patch_eaa_paths):
+    """Run the real HTTP server on a free port; return a request function."""
+    eaa = patch_eaa_paths
+    _seed_agents(
+        eaa,
+        [
+            _ext("alpha", "alpha-secret"),
+            _ext("beta", "beta-secret"),
+            _ext("off", "off-secret", status="deactivated"),
+            {"name": "legacy", "type": "external", "status": "online"},
+            _ext("planner", "planner-secret", type="internal"),
+        ],
+    )
+    server = eaa.HTTPServer(("127.0.0.1", 0), eaa._Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def call(method, path, name=None, secret=None, body=None, **headers):
+        if name is not None:
+            headers["X-Agent-Name"] = name
+        if secret is not None:
+            headers["X-Agent-Secret"] = secret
+        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    yield call
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def test_api_accepts_matching_name_and_secret(api):
+    assert api("GET", "/ping", "alpha", "alpha-secret") == (200, {"unread": 0})
+
+
+@pytest.mark.parametrize(
+    "name, secret",
+    [
+        (None, None),
+        ("alpha", None),
+        (None, "alpha-secret"),
+        ("alpha", ""),
+        ("alpha", "wrong"),
+        ("alpha", "beta-secret"),  # another agent's secret
+        ("ghost", "alpha-secret"),
+        ("legacy", "anything"),  # registered before secrets existed
+        ("planner", "planner-secret"),  # internal agents may not use the API
+        ("alpha", "caf\xe9"),  # non-ASCII must not crash
+    ],
+)
+def test_api_rejects_bad_credentials(api, name, secret):
+    assert api("GET", "/ping", name, secret)[0] == 401
+
+
+def test_api_rejects_the_hash_itself_as_secret(api):
+    digest = hashlib.sha256(b"alpha-secret").hexdigest()
+    assert api("GET", "/ping", "alpha", digest)[0] == 401
+
+
+def test_api_does_not_reveal_which_agents_exist(api):
+    assert api("GET", "/ping", "alpha", "wrong") == api("GET", "/ping", "ghost", "x")
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/read-inbox", '{"ids": ["m1"]}'),
+        ("/write-outbox", '{"type": "info", "subject": "s", "content": "c"}'),
+        ("/upload", "data"),
+        ("/update", '{"status": "deactivated"}'),
+    ],
+)
+def test_api_write_routes_need_the_secret(api, patch_eaa_paths, path, body):
+    before = patch_eaa_paths.AGENTS_FILE.read_text()
+    status, _ = api("POST", path, "alpha", "wrong", body, **{"X-Filename": "f.txt"})
+    assert status == 401
+    assert patch_eaa_paths.AGENTS_FILE.read_text() == before
+    assert not patch_eaa_paths._agent_outbox("alpha").exists()
+    assert not (patch_eaa_paths.WORKSPACE_UPLOAD_DIR / "alpha").exists()
+
+
+def test_api_deactivated_agent_needs_secret_before_status_is_shown(api):
+    assert api("POST", "/read-inbox", "off", "wrong")[0] == 401
+    assert api("POST", "/read-inbox", "off", "off-secret")[0] == 403
+
+
+def test_api_update_never_returns_or_changes_secret_hash(api):
+    ok = api("POST", "/update", "alpha", "alpha-secret", '{"status": "online"}')
+    assert ok[0] == 200
+    assert "secret_hash" not in ok[1]["agent"]
+    bad = api("POST", "/update", "alpha", "alpha-secret", '{"secret_hash": "x"}')
+    assert bad[0] == 400
+
+
+def test_api_health_needs_no_credentials(api):
+    assert api("GET", "/health") == (200, {"status": "ok"})

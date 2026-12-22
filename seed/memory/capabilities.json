@@ -191,7 +191,7 @@
   {
     "id": "register_external_agent",
     "name": "Register External Agent",
-    "description": "CLI to add/update external-agent entries in agents.json and seed empty per-agent inbox/outbox files at /agent/messages/external/<name>/; accepts responsibilities, capabilities (file or inline JSON), and an optional timeout; supports --list, --deactivate, and --setup operational subcommands (--setup prints a Claude Code Monitor watch prompt by default, or a /loop prompt via --client loop)",
+    "description": "CLI to add/update external-agent entries in agents.json and seed empty per-agent inbox/outbox files at /agent/messages/external/<name>/; accepts responsibilities, capabilities (file or inline JSON), and an optional timeout; issues a per-agent API secret (hash in agents.json, secret in KeePass); supports --list, --deactivate, --rotate-secret, and --setup operational subcommands (--setup prints a Claude Code Monitor watch prompt by default, or a /loop prompt via --client loop)",
     "category": "communication",
     "enabled": true
   },
@@ -205,7 +205,7 @@
   {
     "id": "external_agent_api",
     "name": "External Agent API",
-    "description": "HTTP service on port 8083 (routed at /external-agent/* via Caddy with basic auth) that lets registered external agents talk to the main agent via per-agent inbox/outbox files at /agent/messages/external/<name>/. Routes: read-inbox, write-outbox, ping, update (patch status/capabilities/responsibilities; status=deactivated halts forwarding). Background sweeper drains each agent's outbox into /agent/messages/inbox.json with source=external_agent and reply_to=<inbox path>. Registry at memory/agents.json.",
+    "description": "HTTP service on port 8083 (routed at /external-agent/* via Caddy; each agent authenticates with X-Agent-Name + X-Agent-Secret) that lets registered external agents talk to the main agent via per-agent inbox/outbox files at /agent/messages/external/<name>/. Routes: read-inbox, write-outbox, ping, update (patch status/capabilities/responsibilities; status=deactivated halts forwarding). Background sweeper drains each agent's outbox into /agent/messages/inbox.json with source=external_agent and reply_to=<inbox path>. Registry at memory/agents.json.",
     "category": "communication",
     "enabled": true
   },

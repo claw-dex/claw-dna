@@ -6,12 +6,18 @@ HTTP service that lets remote/external agents talk to the main agent via a
 file-backed inbox/outbox per agent.
 
 - Listens on port 8083
-- Caddy routes /external-agent/* to this service (prefix is stripped, basic
-  auth applied at the gateway)
+- Caddy routes /external-agent/* to this service (prefix is stripped).
+  Portal basic auth does not cover this path; the service authenticates every
+  request itself with a per-agent secret
 - Per-agent files live at /agent/messages/external/<name>/{inbox,outbox}.json
 - Registry lives at /agent/memory/agents.json
 
-Routes (agent identified via X-Agent-Name header):
+Auth: every route except GET /health requires X-Agent-Name and X-Agent-Secret.
+The secret must match the agent's secret_hash (SHA-256) in agents.json; secrets
+are issued by scripts/register_external_agent.py. Agents without a secret_hash
+are rejected until one is issued with --rotate-secret.
+
+Routes:
   POST /read-inbox    -> body: {"ids": ["<id1>","<id2>",...]}. Returns the
                          matching messages from the agent's inbox and flips
                          each to read=true atomically. Every requested id
@@ -32,7 +38,7 @@ Routes (agent identified via X-Agent-Name header):
                          to halt its Monitor watch or /loop (no last_ping_at
                          update in that case).
   POST /upload        -> upload a file artifact to the main agent workspace.
-                         Requires X-Agent-Name (like the other routes) plus
+                         Requires the auth headers (like the other routes) plus
                          X-Filename: <basename> (must match
                          [A-Za-z0-9][A-Za-z0-9._-]+, no path separators).
                          Body: raw file bytes (binary OK), max 25 MB else 413.
@@ -49,7 +55,7 @@ Routes (agent identified via X-Agent-Name header):
                          Setting status="deactivated" stops the sweeper from
                          forwarding this agent's outbox; the agent can later
                          POST /update with status="online" to reactivate.
-  GET  /health        -> liveness probe (no agent header required).
+  GET  /health        -> liveness probe (no auth headers required).
 
 Background sweeper:
   Every SWEEP_SECONDS (10s, hardcoded):
@@ -77,6 +83,8 @@ Setup:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import re
@@ -131,8 +139,9 @@ log = logging.getLogger("external_agent_api")
 _README = """\
 External Agent API — spec.
 
-Auth: HTTP Basic at the gateway. All routes except GET /health require
-header `X-Agent-Name: <name>`. Timestamps are ISO8601 UTC.
+Auth: all routes except GET /health require headers `X-Agent-Name: <name>`
+and `X-Agent-Secret: <secret>`. On 401, ask your operator for a new
+connection prompt. Timestamps are ISO8601 UTC.
 Field type defaults to string; non-string types are annotated as
 (int) / (bool) / (array) / (object) / (array of <type>).
 
@@ -187,7 +196,8 @@ POST /update
           "agent" (object: {name, status, capabilities (array), responsibilities})}
 
 Errors (JSON, include this readme on 4xx):
-  400 bad input | 403 deactivated | 404 unknown agent or route |
+  400 bad input | 401 missing or wrong agent name/secret |
+  403 deactivated | 404 unknown route |
   413 body too large (JSON: 1 MB; /upload: 25 MB)
 """
 
@@ -231,6 +241,21 @@ def _find_agent(agents: list, name: str) -> dict | None:
         if isinstance(a, dict) and a.get("name") == name:
             return a
     return None
+
+
+def _secret_matches(agent: dict | None, secret: str) -> bool:
+    """True if *secret* hashes to the external agent's stored secret_hash.
+
+    Unknown agents, internal agents, and entries without a secret_hash never
+    match, so a missing secret fails closed.
+    """
+    expected = ""
+    if agent is not None and agent.get("type") == "external":
+        expected = agent.get("secret_hash")
+    if not isinstance(expected, str):
+        expected = ""
+    actual = hashlib.sha256(secret.encode("utf-8", "surrogateescape")).hexdigest()
+    return hmac.compare_digest(actual.encode(), expected.encode())
 
 
 def _agent_inbox(name: str) -> Path:
@@ -850,14 +875,25 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _resolve_agent(self, *, allow_deactivated: bool = False):
         """Return (agent_dict, None) on success, or (None, (status, body))."""
-        name = self.headers.get("X-Agent-Name") or ""
-        name = name.strip()
-        if not name:
-            return None, (400, {"status": "error", "detail": "missing X-Agent-Name"})
-        agents = _load_agents()
-        agent = _find_agent(agents, name)
-        if agent is None:
-            return None, (404, {"status": "error", "detail": f"unknown agent: {name}"})
+        name = (self.headers.get("X-Agent-Name") or "").strip()
+        secret = (self.headers.get("X-Agent-Secret") or "").strip()
+        if not name or not secret:
+            return None, (
+                401,
+                {
+                    "status": "error",
+                    "detail": "X-Agent-Name and X-Agent-Secret are required",
+                },
+            )
+        agent = _find_agent(_load_agents(), name)
+        # Same answer for an unknown name and a wrong secret, so callers cannot
+        # probe which agents exist.
+        if not _secret_matches(agent, secret):
+            log.warning(f"Rejected {self.command} request: bad agent credentials")
+            return None, (
+                401,
+                {"status": "error", "detail": "invalid agent name or secret"},
+            )
         if not allow_deactivated and agent.get("status") == "deactivated":
             return None, (403, {"status": "error", "detail": "agent is deactivated"})
         return agent, None

@@ -20,8 +20,14 @@ Usage:
   # Operational:
   uv run python scripts/register_external_agent.py --list
   uv run python scripts/register_external_agent.py --deactivate research-bot
+  uv run python scripts/register_external_agent.py --rotate-secret research-bot
   uv run python scripts/register_external_agent.py --setup research-bot
   uv run python scripts/register_external_agent.py --setup research-bot --client loop
+
+Registering creates a secret the agent must send as `X-Agent-Secret` next to
+`X-Agent-Name`. agents.json keeps only its SHA-256 hash; the secret itself is
+stored in KeePass. Re-registering keeps the secret; `--rotate-secret` replaces it
+(also use it for agents registered before secrets existed).
 
 `--setup` prints the connection prompt for the external agent. The default
 `--client monitor` targets Claude Code: the agent starts a `Monitor` watch
@@ -34,9 +40,11 @@ clients without a Monitor tool (e.g. Codex).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import re
+import secrets
 import shlex
 import sys
 from pathlib import Path
@@ -46,6 +54,8 @@ from pathlib import Path
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _SERVICES_DIR = _SCRIPT_DIR.parent / "services"
 sys.path.insert(0, str(_SERVICES_DIR))
+sys.path.insert(0, str(_SCRIPT_DIR))
+import keepass  # noqa: E402
 from shared import locked_json_rw, read_json_file  # noqa: E402
 
 # Repo-relative paths so this script can run outside the deployed container too.
@@ -64,11 +74,10 @@ MONITOR_TIMEOUT_MS = 1_800_000
 # Consecutive failed polls before the watch script reports PING_FAILED.
 PING_FAIL_THRESHOLD = 3
 
-# Portal config paths — kept in sync with scripts/portal_config.py.
+# Portal config path — kept in sync with scripts/portal_config.py.
 PORTAL_CONFIG_PATH = BASE / "memory" / "portal_config.json"
-KEEPASS_DB = Path("/home/agent/.keepass/credentials.kdbx")
 KEEPASS_GROUP = "System"
-KEEPASS_PORTAL_BASIC_AUTH = "PORTAL_BASIC_AUTH"
+KEEPASS_SECRET_PREFIX = "EXTERNAL_AGENT_SECRET_"
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
@@ -118,6 +127,9 @@ def cmd_register(args) -> int:
         "last_ping_at": None,
     }
 
+    secret = secrets.token_urlsafe(32)
+    issued = {"new": True}
+
     def _rw(items):
         if not isinstance(items, list):
             items = []
@@ -128,12 +140,17 @@ def cmd_register(args) -> int:
                 # currently-online agent into "offline".
                 if existing.get("last_ping_at"):
                     merged["last_ping_at"] = existing["last_ping_at"]
+                # Keep a working secret so updating an agent does not lock it out.
+                if existing.get("secret_hash"):
+                    issued["new"] = False
+                else:
+                    merged["secret_hash"] = _hash_secret(secret)
                 # Re-registration intentionally clears "deactivated" so the
                 # operator can use it to bring an agent back. Other statuses
                 # are recomputed by the sweeper.
                 items[i] = merged
                 return items
-        items.append(entry)
+        items.append({**entry, "secret_hash": _hash_secret(secret)})
         return items
 
     if not locked_json_rw(_rw, json_file=AGENTS_FILE, default=[]):
@@ -141,6 +158,39 @@ def cmd_register(args) -> int:
     print(f"Registered/updated agent {name!r}")
     print(f"  inbox:  {inbox}")
     print(f"  outbox: {outbox}")
+    if issued["new"]:
+        _save_secret(name, secret)
+    else:
+        print("  secret: unchanged (use --rotate-secret to replace it)")
+    return 0
+
+
+def cmd_rotate_secret(args) -> int:
+    name = args.rotate_secret.strip()
+    secret = secrets.token_urlsafe(32)
+    matched = {"hit": False}
+
+    def _rw(items):
+        if not isinstance(items, list):
+            return items
+        for a in items:
+            if (
+                isinstance(a, dict)
+                and a.get("name") == name
+                and a.get("type") == "external"
+            ):
+                a["secret_hash"] = _hash_secret(secret)
+                matched["hit"] = True
+        return items
+
+    if not locked_json_rw(_rw, json_file=AGENTS_FILE, default=[]):
+        raise SystemExit("failed to update agents.json")
+    if not matched["hit"]:
+        print(f"No external agent named {name!r}", file=sys.stderr)
+        return 1
+    print(f"New secret for {name!r}; the old one no longer works.")
+    _save_secret(name, secret)
+    print(f"Run --setup {name} and paste the new prompt into the agent's session.")
     return 0
 
 
@@ -194,25 +244,40 @@ def _load_public_url() -> str | None:
     return url.rstrip("/") if isinstance(url, str) and url else None
 
 
-def _load_basic_auth() -> tuple[str | None, str | None]:
-    """Return (username, password) from KeePass, or (None, None) if not configured."""
-    if not KEEPASS_DB.exists():
-        return None, None
-    try:
-        from pykeepass import PyKeePass  # type: ignore[import-not-found]
-
-        kp = PyKeePass(str(KEEPASS_DB), password="")
-        entry = kp.find_entries(title=KEEPASS_PORTAL_BASIC_AUTH, first=True)
-        if not entry:
-            return None, None
-        return entry.username or None, entry.password or None
-    except Exception:
-        return None, None
+def _secret_title(name: str) -> str:
+    return KEEPASS_SECRET_PREFIX + name
 
 
-def _protocol_text(name: str, base_url: str, creds: str) -> str:
+def _hash_secret(secret: str) -> str:
+    """Hash kept in agents.json; services/external_agent_api.py compares it."""
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def _save_secret(name: str, secret: str) -> None:
+    """Store the secret in KeePass, or print it once if that is not possible."""
+    title = _secret_title(name)
+    if keepass.store_credential(title, name, secret, group=KEEPASS_GROUP):
+        print(f"  secret: saved to KeePass ({KEEPASS_GROUP}/{title})")
+        return
+    print(
+        "WARNING: could not save the secret to KeePass. Copy it now, it will "
+        "not be shown again:",
+        file=sys.stderr,
+    )
+    print(f"  secret: {secret}")
+
+
+def _auth_headers(name: str, secret: str) -> str:
+    """curl flags for the two headers the API requires on every call."""
+    return (
+        f"-H {shlex.quote('X-Agent-Name: ' + name)} "
+        f"-H {shlex.quote('X-Agent-Secret: ' + secret)}"
+    )
+
+
+def _protocol_text(name: str, base_url: str, secret: str) -> str:
     """How to fetch, work on, and answer inbox items. Shared by both clients."""
-    curl = f"curl -s -u {shlex.quote(creds)} -H 'X-Agent-Name: {name}'"
+    curl = f"curl -s {_auth_headers(name, secret)}"
     return (
         f"`{curl} -H 'Content-Type: application/json' "
         f"-d '{{\"ids\":<unread_ids>}}' {base_url}/read-inbox` to fetch+mark-read, "
@@ -235,7 +300,7 @@ def _protocol_text(name: str, base_url: str, creds: str) -> str:
     )
 
 
-def _monitor_command(name: str, base_url: str, creds: str, poll_seconds: int) -> str:
+def _monitor_command(name: str, base_url: str, secret: str, poll_seconds: int) -> str:
     """POSIX sh watch script for Claude Code's Monitor tool.
 
     Polls GET /ping (which also keeps the agent "online") and prints a line
@@ -244,8 +309,8 @@ def _monitor_command(name: str, base_url: str, creds: str, poll_seconds: int) ->
     tokens. Uses only curl + sh builtins, so it also runs under zsh.
     """
     curl = (
-        f"curl -s -m 20 -w ' %{{http_code}}' -u {shlex.quote(creds)} "
-        f"-H {shlex.quote('X-Agent-Name: ' + name)} {shlex.quote(base_url + '/ping')}"
+        f"curl -s -m 20 -w ' %{{http_code}}' "
+        f"{_auth_headers(name, secret)} {shlex.quote(base_url + '/ping')}"
     )
     return "\n".join(
         [
@@ -275,15 +340,15 @@ def _monitor_command(name: str, base_url: str, creds: str, poll_seconds: int) ->
     )
 
 
-def _monitor_prompt(name: str, base_url: str, creds: str, poll_seconds: int) -> str:
-    command = _monitor_command(name, base_url, creds, poll_seconds)
+def _monitor_prompt(name: str, base_url: str, secret: str, poll_seconds: int) -> str:
+    command = _monitor_command(name, base_url, secret, poll_seconds)
     return (
         f"You are external agent '{name}'. Run this as a Monitor with "
         f"`timeout_ms: {MONITOR_TIMEOUT_MS}` (the maximum):\n\n"
         f"```sh\n{command}\n```\n\n"
         f"It polls /ping every {poll_seconds}s and prints only on change:\n"
         "- `INBOX {...}`: for ids you have not fetched yet, run "
-        + _protocol_text(name, base_url, creds)
+        + _protocol_text(name, base_url, secret)
         + "\n"
         "- `DEACTIVATED {...}`: stop and do not re-arm; unread items stay "
         "queued until you are reactivated.\n"
@@ -293,12 +358,12 @@ def _monitor_prompt(name: str, base_url: str, creds: str, poll_seconds: int) -> 
     )
 
 
-def _loop_prompt(name: str, base_url: str, creds: str) -> str:
+def _loop_prompt(name: str, base_url: str, secret: str) -> str:
     return (
         f"/loop 10m You are external agent '{name}'. Each tick, run "
-        f"`curl -s -u {shlex.quote(creds)} -H 'X-Agent-Name: {name}' {base_url}/ping`. "
+        f"`curl -s {_auth_headers(name, secret)} {base_url}/ping`. "
         "If it lists `unread_ids`: for ids you have not fetched yet, run "
-        + _protocol_text(name, base_url, creds)
+        + _protocol_text(name, base_url, secret)
         + ' If it returns `"status": "deactivated"`: stop the loop; unread items '
         "stay queued until you are reactivated."
     )
@@ -341,15 +406,22 @@ def cmd_setup(args) -> int:
     public_url = _load_public_url()
     base_url = (public_url or "https://<your-host>") + "/external-agent"
 
-    user, password = _load_basic_auth()
-    creds = f"{user}:{password}" if user and password else "<user>:<pass>"
+    # A stale or missing KeePass entry would print a prompt that only gets 401s.
+    secret = keepass.get_credential(_secret_title(name))
+    if not secret or _hash_secret(secret) != agent.get("secret_hash"):
+        print(
+            f"No usable secret for {name!r} in KeePass. "
+            f"Run --rotate-secret {name} to issue one.",
+            file=sys.stderr,
+        )
+        return 1
 
     if client == "loop":
         print("Paste this to your Codex / other agent (no Monitor tool):")
-        print(f"```{_loop_prompt(name, base_url, creds)}```")
+        print(f"```{_loop_prompt(name, base_url, secret)}```")
     else:
         print("Paste this into your Claude Code session:")
-        print(_monitor_prompt(name, base_url, creds, poll_seconds))
+        print(_monitor_prompt(name, base_url, secret, poll_seconds))
     return 0
 
 
@@ -364,6 +436,11 @@ def main() -> int:
     p.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     p.add_argument("--list", action="store_true", help="List registered agents")
     p.add_argument("--deactivate", metavar="NAME", help="Mark an agent as deactivated")
+    p.add_argument(
+        "--rotate-secret",
+        metavar="NAME",
+        help="Issue a new API secret for an agent; the old one stops working",
+    )
     p.add_argument(
         "--setup",
         metavar="NAME",
@@ -388,10 +465,14 @@ def main() -> int:
         return cmd_list(args)
     if args.deactivate:
         return cmd_deactivate(args)
+    if args.rotate_secret:
+        return cmd_rotate_secret(args)
     if args.setup:
         return cmd_setup(args)
     if not args.name:
-        p.error("--name is required (or use --list / --deactivate / --setup)")
+        p.error(
+            "--name is required (or use --list / --deactivate / --rotate-secret / --setup)"
+        )
     return cmd_register(args)
 
 

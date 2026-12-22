@@ -1,6 +1,6 @@
 ---
 name: register-external-agent
-description: Register, onboard, list, deactivate, and re-issue connection prompts for **external agents** — separate, out-of-process LLM sessions (e.g. another Claude Code or Codex instance running elsewhere) that talk to the main agent over the external_agent_api HTTP service at /external-agent/*. Use when the user asks to "register an external agent", "delegate work to an external agent / research-bot / external coding agent", "connect another Claude Code / Codex agent", "list registered external agents" (e.g. before delegating a goal, to pick one whose responsibilities match), "deactivate an external agent" (kill switch — stops the sweeper from forwarding their outbox), or "re-issue / regenerate connection instructions" after a crash, restart, or for a second instance. NOT for in-process subagents spawned via the Agent / Task tool, NOT for sending one-off messages to a registered external agent (write to `messages/external/<name>/inbox.json` or use the `reply_to` on a forwarded item), NOT for authenticating the API (Caddy already applies basic auth at `/external-agent/*`), NOT for entries in `memory/capabilities.json` or `memory/services.json` — those are all internal to this agent and unrelated to the external-agent registry.
+description: Register, onboard, list, deactivate, and re-issue connection prompts for **external agents** — separate, out-of-process LLM sessions (e.g. another Claude Code or Codex instance running elsewhere) that talk to the main agent over the external_agent_api HTTP service at /external-agent/*. Use when the user asks to "register an external agent", "delegate work to an external agent / research-bot / external coding agent", "connect another Claude Code / Codex agent", "list registered external agents" (e.g. before delegating a goal, to pick one whose responsibilities match), "deactivate an external agent" (kill switch — stops the sweeper from forwarding their outbox), "rotate / replace an external agent's secret", or "re-issue / regenerate connection instructions" after a crash, restart, or for a second instance. NOT for in-process subagents spawned via the Agent / Task tool, NOT for sending one-off messages to a registered external agent (write to `messages/external/<name>/inbox.json` or use the `reply_to` on a forwarded item), NOT for entries in `memory/capabilities.json` or `memory/services.json` — those are all internal to this agent and unrelated to the external-agent registry.
 ---
 
 # register-external-agent
@@ -13,10 +13,20 @@ CLI for managing the external-agent registry at `/agent/memory/agents.json` and 
 
 | Action | Flag | Effect |
 |--------|------|--------|
-| Register / update | `--name <agent-name> --responsibilities "<text>" [--capabilities-file F \| --capabilities-inline JSON] [--timeout-seconds N]` | Adds (or upserts) the agent in `agents.json`, creates empty `messages/external/<agent-name>/{inbox,outbox}.json`, and clears any prior `deactivated` status. |
+| Register / update | `--name <agent-name> --responsibilities "<text>" [--capabilities-file F \| --capabilities-inline JSON] [--timeout-seconds N]` | Adds (or upserts) the agent in `agents.json`, creates empty `messages/external/<agent-name>/{inbox,outbox}.json`, issues an API secret if the agent has none, and clears any prior `deactivated` status. |
 | List | `--list` | One line per agent: name, type, status, timeout, last_ping_at. |
 | Deactivate | `--deactivate <agent-name>` | Sets `status="deactivated"` so the API rejects all routes except `POST /update` and the sweeper skips that agent. Exits non-zero if `<agent-name>` isn't registered. |
+| Rotate secret | `--rotate-secret <agent-name>` | Issues a new API secret; the old one stops working at once. Run `--setup` again and give the agent the new prompt. |
 | Connection prompt | `--setup <agent-name> [--client monitor\|loop] [--poll-seconds N]` | Prints the prompt the operator pastes into the external agent's session. Default `--client monitor` is for Claude Code: the agent starts one persistent background `Monitor` watch that polls `/ping` every N seconds (default 30) and wakes the agent only when something changes. `--client loop` prints the older `/loop 10m ...` prompt for Codex or any client without a `Monitor` tool. Show this prompt to the user to help set up the external agent. |
+
+## Authentication
+
+Every API call except `GET /health` must send both `X-Agent-Name` and `X-Agent-Secret`. A missing or wrong value returns 401.
+
+- Registering an agent creates its secret. `agents.json` keeps only a SHA-256 hash (`secret_hash`); the secret is stored in KeePass as `System/EXTERNAL_AGENT_SECRET_<name>`.
+- `--setup` puts the secret in the connection prompt, so treat that prompt as confidential.
+- Portal basic auth does not cover `/external-agent/*`. External agents never need the portal username or password.
+- **Upgrading:** agents registered before secrets existed get 401 until you run `--rotate-secret <name>` and paste the new `--setup` prompt. If portal auth is on, restart Caddy (or the container) once so it stops asking for the portal login on this path. Older prompts contained the portal login, so change that password too.
 
 ## Typical flows
 
@@ -83,7 +93,7 @@ The agent's outbox stops draining into the main inbox, and any incoming `read-in
 
 ### 5. Re-issue the connection prompt
 
-If the remote session was lost (a crashed or restarted Claude Code session also loses its Monitor watch), just rerun `--setup` — it reads live config + credentials, so the printed instruction always reflects the current host and password.
+If the remote session was lost (a crashed or restarted Claude Code session also loses its Monitor watch), just rerun `--setup` — it reads live config + credentials, so the printed instruction always reflects the current host and secret. If the secret may have leaked, run `--rotate-secret` first.
 
 ## Inputs and validation
 
@@ -98,7 +108,7 @@ If the remote session was lost (a crashed or restarted Claude Code session also 
 
 - Registry: `/agent/memory/agents.json` (list of agent dicts).
 - Per-agent files: `/agent/messages/external/<name>/{inbox,outbox,inbox_history,outbox_history}.json`. The sweeper moves read inbox entries (read_at older than 10 minutes) from `inbox.json` into `inbox_history.json`, and forwarded outbox entries from `outbox.json` into `outbox_history.json`.
-- Portal config the script reads for `--setup`: `/agent/memory/portal_config.json` and KeePass entry `System/PORTAL_BASIC_AUTH`.
+- Portal config the script reads for `--setup`: `/agent/memory/portal_config.json` and KeePass entry `System/EXTERNAL_AGENT_SECRET_<name>`.
 - Service that consumes all of the above: `services/external_agent_api.py` (port 8083, routed via Caddy at `/external-agent/*`).
 
 ## Heuristics for the main agent
