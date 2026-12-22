@@ -102,7 +102,7 @@ After the backup completes, tell the user:
 >
 > **Next steps to migrate to the new agent container:**
 >
-> 1. **Download** the backup zip from this container to your local machine (portal file browser, or `scp <source-host>:/agent/backup/agent_full_backup_<TIMESTAMP>.zip ./`).
+> 1. **Download** the backup zip from this container to your local machine with `docker cp <container>:/agent/backup/agent_full_backup_<TIMESTAMP>.zip ./` or `scp <source-host>:/agent/backup/agent_full_backup_<TIMESTAMP>.zip ./`. It contains credentials, so the portal file browser blocks it.
 > 2. **Upload** the zip to the target agent container at `/agent/backup/` (create the directory if it does not exist):
 >
 >    ```bash

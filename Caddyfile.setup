@@ -20,6 +20,10 @@
         @blocked_credentials path */.keepass */.keepass/* */.ssh */.ssh/*
         respond @blocked_credentials 403
 
+        # Full backups contain credentials; copy them with docker cp or scp.
+        @blocked_backups path /backup /backup/* */agent_full_backup_*
+        respond @blocked_backups 403
+
         root * /agent
         uri strip_prefix /_/agent
         file_server browse

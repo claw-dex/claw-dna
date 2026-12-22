@@ -140,7 +140,7 @@ User Browser → localhost:8080 (Caddy Gateway)
 **Public directories** — the following directories are served directly by Caddy to the user's browser:
 
 - `/agent/web/` → served at `/web/` (static files from /agent/web/) and at `/` (index.html home page)
-- `/agent/` → served at `/_/agent/` (directory listing with download links; `.keepass` and `.ssh` folders are blocked)
+- `/agent/` → served at `/_/agent/` (directory listing with download links; `.keepass` and `.ssh` folders, `/agent/backup/`, and `agent_full_backup_*` files are blocked)
 
 Any file you place in these directories is immediately accessible to the user. Do not store secrets, credentials, or sensitive data in them.
 
