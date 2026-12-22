@@ -20,6 +20,7 @@ Usage:
     uv run python scripts/portal_config.py auth --enable user:pass
     uv run python scripts/portal_config.py auth --disable
     uv run python scripts/portal_config.py auth --reapply
+    uv run python scripts/portal_config.py auth --build-config /agent/Caddyfile
     uv run python scripts/portal_config.py auth --show
     uv run python scripts/portal_config.py auth --rollback
 
@@ -47,6 +48,7 @@ CADDY_ADMIN = "http://localhost:2019"
 KEEPASS_DB = Path("/home/agent/.keepass/credentials.kdbx")
 KEEPASS_PORTAL_BASIC_AUTH = "PORTAL_BASIC_AUTH"
 KEEPASS_GROUP = "System"
+_BCRYPT_RE = re.compile(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}")
 
 
 # ── Helper Functions ──────────────────────────────────────────────
@@ -497,7 +499,7 @@ def _disable_auth():
 
 
 def _reapply_auth():
-    """Re-apply auth from saved credentials (called after Caddy restarts)."""
+    """Re-apply auth from saved credentials to a running Caddy."""
     creds = _load_from_keepass()
     if not creds:
         return
@@ -529,6 +531,71 @@ def _reapply_auth():
         print("Auth re-applied from KeePass credentials.")
     else:
         print("WARNING: Failed to re-apply auth.")
+
+
+class _AuthConfigError(Exception):
+    """Portal auth may be enabled, but its route cannot be built."""
+
+
+def _saved_auth_route() -> dict | None:
+    """Auth route for the saved login, or None if auth is not enabled.
+
+    Raises _AuthConfigError when that cannot be decided or the saved login is
+    unusable, so the caller can lock the portal instead of leaving it open.
+    """
+    if not KEEPASS_DB.exists():
+        return None
+    # _load_from_keepass returns None both for "no entry" and "cannot open".
+    _, err = _open_keepass()
+    if err:
+        raise _AuthConfigError(err)
+    creds = _load_from_keepass()
+    if creds is None:
+        return None
+    password_hash = creds["password_hash"]
+    if not _BCRYPT_RE.fullmatch(password_hash):
+        password_hash = _bcrypt_hash(creds["password"]) if creds["password"] else None
+    if not creds["username"] or not password_hash:
+        raise _AuthConfigError("the saved portal login is incomplete")
+    return _build_auth_route(creds["username"], password_hash)
+
+
+def _build_config(caddyfile: str) -> str:
+    """Caddy JSON for *caddyfile* with the auth route first, if auth is enabled.
+
+    bootstrap.sh starts Caddy from this, so auth is active before the port
+    opens. The route has the same shape and @id as the one --enable adds.
+    """
+    route = _saved_auth_route()
+    result = subprocess.run(
+        ["caddy", "adapt", "--config", caddyfile, "--adapter", "caddyfile"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise _AuthConfigError(f"caddy adapt failed: {result.stderr.strip()}")
+    config = json.loads(result.stdout)
+    if route is not None:
+        gateways = [
+            s
+            for s in config["apps"]["http"]["servers"].values()
+            if any(":8080" in addr for addr in s.get("listen", []))
+        ]
+        if len(gateways) != 1:
+            raise _AuthConfigError("expected exactly one server on :8080")
+        gateways[0].setdefault("routes", []).insert(0, route)
+    return json.dumps(config)
+
+
+def _print_config(caddyfile: str) -> None:
+    """Print the config; any failure exits 1 with nothing on stdout."""
+    try:
+        config = _build_config(caddyfile)
+    except Exception as e:
+        print(f"ERROR: could not build the Caddy config: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(config)
 
 
 def _show_creds():
@@ -566,13 +633,15 @@ def cmd_auth(args):
         _disable_auth()
     elif args.reapply:
         _reapply_auth()
+    elif args.build_config:
+        _print_config(args.build_config)
     elif args.show:
         _show_creds()
     elif args.rollback:
         _rollback_auth()
     else:
         print(
-            "Usage: portal_config.py auth --enable user:pass | --disable | --reapply | --show | --rollback"
+            "Usage: portal_config.py auth --enable user:pass | --disable | --reapply | --build-config FILE | --show | --rollback"
         )
         sys.exit(1)
 
@@ -624,6 +693,11 @@ def main():
     auth_group.add_argument("--disable", action="store_true", help="Disable auth")
     auth_group.add_argument(
         "--reapply", action="store_true", help="Re-apply from saved credentials"
+    )
+    auth_group.add_argument(
+        "--build-config",
+        metavar="CADDYFILE",
+        help="Print Caddy JSON for CADDYFILE with saved auth included",
     )
     auth_group.add_argument(
         "--show", action="store_true", help="Show current credentials"

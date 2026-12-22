@@ -1,0 +1,23 @@
+# Used by bootstrap.sh when portal auth may be enabled but could not be loaded
+# from KeePass. Nothing that needs the portal login is served; the two routes
+# that never use it keep working.
+{
+    admin localhost:2019
+    auto_https off
+}
+
+:8080 {
+    handle /webhook/* {
+        uri strip_prefix /webhook
+        reverse_proxy localhost:8082
+    }
+
+    handle /external-agent/* {
+        uri strip_prefix /external-agent
+        reverse_proxy localhost:8083
+    }
+
+    handle {
+        respond "Portal locked: could not load the portal login from KeePass. See the container log." 503
+    }
+}

@@ -265,3 +265,87 @@ def test_rollback_not_enabled(monkeypatch, capsys):
     monkeypatch.setattr(pc, "_auth_exists", lambda: False)
     pc._rollback_auth()
     assert "nothing to rollback" in capsys.readouterr().out
+
+
+# ─── --build-config (auth included before Caddy starts) ─────────────────────
+
+_HASH = "$2a$14$" + "a" * 53
+
+
+@pytest.fixture
+def saved_auth(monkeypatch, tmp_path):
+    """KeePass and `caddy adapt` stand-ins; returns the mutable saved login."""
+    db = tmp_path / "c.kdbx"
+    db.write_text("x")
+    creds = {"username": "u", "password": "p", "password_hash": _HASH}
+    adapted = {
+        "apps": {
+            "http": {
+                "servers": {"srv0": {"listen": [":8080"], "routes": [{"handle": []}]}}
+            }
+        }
+    }
+    monkeypatch.setattr(pc, "KEEPASS_DB", db)
+    monkeypatch.setattr(pc, "_open_keepass", lambda: (object(), None))
+    monkeypatch.setattr(pc, "_load_from_keepass", lambda: creds)
+    monkeypatch.setattr(pc, "_bcrypt_hash", lambda pw: f"hashed:{pw}")
+    monkeypatch.setattr(
+        pc.subprocess,
+        "run",
+        lambda *a, **k: argparse.Namespace(
+            returncode=0, stdout=json.dumps(adapted), stderr=""
+        ),
+    )
+    return creds
+
+
+def _routes(config: str) -> list:
+    return json.loads(config)["apps"]["http"]["servers"]["srv0"]["routes"]
+
+
+def test_build_config_puts_auth_first(saved_auth):
+    routes = _routes(pc._build_config("Caddyfile"))
+    assert routes == [pc._build_auth_route("u", _HASH), {"handle": []}]
+
+
+@pytest.mark.parametrize("bad_hash", ["", "junk"])
+def test_build_config_rehashes_bad_hash(saved_auth, bad_hash):
+    saved_auth["password_hash"] = bad_hash
+    routes = _routes(pc._build_config("Caddyfile"))
+    assert routes[0] == pc._build_auth_route("u", "hashed:p")
+
+
+def test_build_config_without_saved_login_has_no_auth(saved_auth, monkeypatch):
+    monkeypatch.setattr(pc, "_load_from_keepass", lambda: None)
+    assert _routes(pc._build_config("Caddyfile")) == [{"handle": []}]
+
+
+def _break_keepass(monkeypatch, creds):
+    monkeypatch.setattr(pc, "_open_keepass", lambda: (None, "corrupt"))
+    monkeypatch.setattr(pc, "_load_from_keepass", lambda: None)
+
+
+def _break_login(monkeypatch, creds):
+    creds.update(password="", password_hash="")
+
+
+def _break_adapt(monkeypatch, creds):
+    monkeypatch.setattr(
+        pc.subprocess,
+        "run",
+        lambda *a, **k: argparse.Namespace(returncode=1, stdout="", stderr="bad"),
+    )
+
+
+@pytest.mark.parametrize("break_it", [_break_keepass, _break_login, _break_adapt])
+def test_build_config_failure_prints_nothing_and_exits_1(
+    saved_auth, monkeypatch, capsys, break_it
+):
+    break_it(monkeypatch, saved_auth)
+    monkeypatch.setattr(
+        sys, "argv", ["portal_config.py", "auth", "--build-config", "Caddyfile"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        pc.main()
+    assert exc.value.code == 1
+    assert capsys.readouterr().out == ""

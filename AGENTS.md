@@ -12,6 +12,7 @@ Agent-specific instructions loaded by the AI coding agent at session start.
 ├── heartbeat.sh                 ← Heartbeat loop invoked on this script in intervals (immutable)
 ├── server.py                    ← Portal entry point for uvicorn (`server:asgi`; thin shim over app/main.py)
 ├── Caddyfile                    ← Caddy gateway initial config (DO NOT EDIT — use Caddy API instead)
+├── Caddyfile.locked             ← Fallback config when the saved portal login cannot be loaded (DO NOT EDIT)
 ├── system.md                    ← Agent system prompt (read-only, immutable)
 ├── constitution.md              ← Immutable rules (read-only, chmod 444)
 ├── pyproject.toml               ← Python dependencies (if edit then `uv sync`)

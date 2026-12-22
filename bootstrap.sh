@@ -60,7 +60,6 @@ is_authenticated() {
 
 CADDY_PID=""
 PORTAL_PID=""
-REAPPLY_PID=""
 
 # Kill any stale processes holding a port before restarting a service.
 # This prevents "port not available" loops when the wrapper PID (uv) exits
@@ -83,26 +82,77 @@ kill_stale_portal() {
     fi
 }
 
+KEEPASS_DB="/home/agent/.keepass/credentials.kdbx"
+CADDY_LOCKED=false
+CADDY_ARGS=()
+CADDY_INPUT=""
+
+# Choose what Caddy loads for Caddyfile $1, with portal auth already included,
+# so port 8080 is never open without the login. If the login cannot be read,
+# use the locked config instead (fail closed); watchdog_loop keeps retrying.
+select_caddy_config() {
+    CADDY_LOCKED=false
+    CADDY_INPUT=""
+    if [ ! -e "$KEEPASS_DB" ]; then
+        # No credential store yet, so auth cannot have been enabled.
+        CADDY_ARGS=(--config "$1" --adapter caddyfile)
+    elif CADDY_INPUT=$(cd /agent && timeout -k 5 60 uv run python \
+            scripts/portal_config.py auth --build-config "$1") && [ -n "$CADDY_INPUT" ]; then
+        CADDY_ARGS=(--config -)
+    else
+        CADDY_LOCKED=true
+        CADDY_INPUT=""
+        CADDY_ARGS=(--config /agent/Caddyfile.locked --adapter caddyfile)
+    fi
+}
+
+warn_if_locked() {
+    if [ "$CADDY_LOCKED" = true ]; then
+        warn "Could not load the portal login from KeePass — portal locked, retrying every 10s"
+    fi
+}
+
+run_caddy() {
+    select_caddy_config "$1"
+    warn_if_locked
+    caddy run "${CADDY_ARGS[@]}" <<< "$CADDY_INPUT" &
+    CADDY_PID=$!
+}
+
 start_caddy() {
     echo -e "${DIM}[$(date -Is)] Starting Caddy gateway on port 8080...${NC}"
-    caddy run --config /agent/Caddyfile --adapter caddyfile &
-    CADDY_PID=$!
+    run_caddy /agent/Caddyfile
 }
 
 start_caddy_setup() {
     echo -e "${DIM}[$(date -Is)] Starting Caddy gateway (setup mode) on port 8080...${NC}"
-    caddy run --config /agent/Caddyfile.setup --adapter caddyfile &
-    CADDY_PID=$!
+    run_caddy /agent/Caddyfile.setup
+}
+
+# Load the config picked by select_caddy_config into the running Caddy.
+apply_caddy_config() {
+    caddy reload "${CADDY_ARGS[@]}" <<< "$CADDY_INPUT" 2>&1 || {
+        warn "Caddy reload failed — restarting with production config"
+        kill $CADDY_PID 2>/dev/null || true
+        wait $CADDY_PID 2>/dev/null || true
+        start_caddy
+    }
 }
 
 reload_caddy_production() {
     echo -e "${DIM}[$(date -Is)] Switching Caddy to production config...${NC}"
-    caddy reload --config /agent/Caddyfile --adapter caddyfile 2>&1 || {
-        warn "Caddy reload failed — restarting with production config"
-        kill $CADDY_PID 2>/dev/null
-        wait $CADDY_PID 2>/dev/null || true
-        start_caddy
-    }
+    select_caddy_config /agent/Caddyfile
+    warn_if_locked
+    apply_caddy_config
+}
+
+# Leave the locked config as soon as the portal login can be read again.
+try_unlock_caddy() {
+    select_caddy_config /agent/Caddyfile
+    if [ "$CADDY_LOCKED" = false ]; then
+        success "Portal login loaded — unlocking the portal"
+        apply_caddy_config
+    fi
 }
 
 start_portal() {
@@ -116,23 +166,6 @@ start_portal() {
     PORTAL_FAILS=0
 }
 
-_reapply_portal_auth() {
-    local ready=false
-    for i in 1 2 3 4 5; do
-        if curl -sf http://localhost:2019/config/ >/dev/null 2>&1; then
-            ready=true
-            break
-        fi
-        sleep 1
-    done
-    if [ "$ready" = false ]; then
-        echo -e "${YELLOW}[$(date -Is)] Caddy admin API not ready after 5s — skipping auth reapply${NC}"
-        return
-    fi
-    cd /agent && uv run python scripts/portal_config.py auth --reapply 2>&1 | \
-        while read -r line; do echo -e "${DIM}[$(date -Is)] $line${NC}"; done
-}
-
 start_services() {
     # Skip Caddy if already running (e.g. started during auth-wait phase)
     if [ -n "$CADDY_PID" ] && kill -0 "$CADDY_PID" 2>/dev/null; then
@@ -141,18 +174,12 @@ start_services() {
         start_caddy
     fi
     start_portal
-    # Delay portal-auth reapply until after the portal is up to avoid CPU contention
-    {
-        sleep 4  # give the portal time to start
-        _reapply_portal_auth
-    } &
-    REAPPLY_PID=$!
     echo -e "${DIM}[$(date -Is)] All services started (Caddy=$CADDY_PID, Portal=$PORTAL_PID)${NC}"
 }
 
 cleanup() {
     echo -e "\n${DIM}[$(date -Is)] Shutting down services...${NC}"
-    kill $CADDY_PID $PORTAL_PID $REAPPLY_PID 2>/dev/null
+    kill $CADDY_PID $PORTAL_PID 2>/dev/null
     # Also kill any child processes (uv spawns uvicorn as a child)
     kill_stale_portal
     wait
@@ -184,7 +211,8 @@ watchdog_loop() {
         if ! kill -0 $CADDY_PID 2>/dev/null; then
             warn "Caddy crashed — restarting..."
             start_caddy
-            _reapply_portal_auth &
+        elif [ "$CADDY_LOCKED" = true ]; then
+            try_unlock_caddy
         fi
         if ! is_portal_alive; then
             warn "Portal crashed — restarting..."
