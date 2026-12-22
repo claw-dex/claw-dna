@@ -14,7 +14,8 @@ writes them to /agent/messages/inbox.json for agent processing.
 Sub-handler registration:
   Registered handlers in HANDLERS own a URL path prefix and take over all
   requests (every HTTP method) to that path — bypassing the default
-  inbox-writing behavior. Used by services/webhook/*_handler.py modules.
+  inbox-writing behavior. Put handlers in
+  services/webhook/*_handler.py modules; none are registered by default.
 
 Setup:
   Start via service manager:
@@ -38,8 +39,6 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from shared import surface_error, write_to_inbox
-
-from webhook.whatsapp_bridge_handler import WhatsAppBridgeHandler
 
 # --- Paths ---
 BASE = Path("/agent")
@@ -82,9 +81,7 @@ def _setup_logging():
 # paths fall through to the default inbox-writing behavior.
 # Add new handlers as a one-line import + append.
 
-HANDLERS: list = [
-    WhatsAppBridgeHandler(),
-]
+HANDLERS: list = []
 
 
 def _find_handler(path: str):

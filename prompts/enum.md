@@ -201,13 +201,13 @@ locally-executed goals.
 | Value | Meaning | When Used |
 |-------|---------|-----------|
 | `response` | Standard reply / result for a request | General updates, answers, completed delegated work |
-| `needs_human` | Blocked; requires user action | Auth, payment, permissions, ambiguous task (see `system.md` line 122). Highlighted distinctly in the portal; external-agent entries with this type are mirrored into the main outbox so Telegram / WhatsApp / etc. pick them up |
+| `needs_human` | Blocked; requires user action | Auth, payment, permissions, ambiguous task (see `system.md` line 122). Highlighted distinctly in the portal; external-agent entries with this type are mirrored into the main outbox so Telegram / Slack / etc. pick them up |
 | `error` | Unrecoverable failure | Crash, unexpected exception, irrecoverable state |
 | `info` | Unsolicited status / FYI | Heartbeat-style updates and periodic status summaries; lowest priority |
 
 **Notes:**
 
-- The main outbox is **not** schema-validated by `services/shared.py:write_to_outbox` — types above are conventions recognized by display code (`app/commands_tab.py`, `app/shared.py`, `services/telegram_bridge.py`, `services/webhook/whatsapp_bridge_handler.py`). Other types still write, but render without an icon/badge.
+- The main outbox is **not** schema-validated by `services/shared.py:write_to_outbox` — types above are conventions recognized by display code (`app/commands_tab.py`, `app/shared.py`, `services/telegram_bridge.py`). Other types still write, but render without an icon/badge.
 - The external-agent endpoint **strictly validates** to `("response", "needs_human", "error", "info")` via `_ALLOWED_OUTBOX_TYPES` in `services/external_agent_api.py:426`.
 - Sweeper forward priority (lower = more urgent): `needs_human` (2), `error` (3), `response` (4), `info` (5).
 - The sweeper forwards each external-agent outbox entry into the main inbox with the type prefixed `agent_` (`agent_response`, `agent_needs_human`, `agent_error`, `agent_info`) and `from.source: "external_agent"` — see the next subsection.
@@ -238,7 +238,7 @@ Inbox items with `from.source: "external_agent"` are forwarded by `external_agen
 Inbox items with `from.source: "internal_agent"` are stamped by `services/internal_agent_chat.py` when an internal SDK-hosted peer agent sends a reply via the `mcp__internal_agent_routing__send_reply` tool. They carry the same shape as external-agent forwards:
 
 - `type`: `agent_response` | `agent_needs_human` | `agent_error` | `agent_info` (chosen by the peer agent itself; not auto-prefixed — the peer picks the `agent_*` value directly via the MCP tool — see `services/internal_agent_chat.py:336-339`). These fall into two categories:
-  - **Final-response** (sent once per task, signals completion): `agent_response` (task done, results ready) and `agent_needs_human` (task blocked, human must intervene). Both types are mirrored into the main outbox so Telegram / WhatsApp surfaces them.
+  - **Final-response** (sent once per task, signals completion): `agent_response` (task done, results ready) and `agent_needs_human` (task blocked, human must intervene). Both types are mirrored into the main outbox so Telegram / Slack surfaces them.
   - **Transient** (may be sent multiple times while working): `agent_error` (recoverable error, work continues) and `agent_info` (unsolicited status update or intermediate progress exchanged between agents). These are NOT mirrored to the outbox.
 - `from.source`: literal `"internal_agent"` (stamped by the daemon via `make_from`).
 - `reply_to`: path to the peer's own inbox so the main agent can reply back.
@@ -271,7 +271,7 @@ Inbox items with `from.source: "internal_agent"` are stamped by `services/intern
 
 The inbox/outbox messages follow an email-like envelope so the agent can tell
 who a message came from and reply to exactly that person (owner + owner-granted
-members across Slack / Telegram / WhatsApp).
+members across Slack / Telegram).
 
 **Inbox fields stamped by the bridges:**
 
@@ -281,14 +281,14 @@ members across Slack / Telegram / WhatsApp).
 
   | Key | Meaning |
   |-----|---------|
-  | `source` | **where the message ORIGINATED** (the primary identity): `slack` \| `telegram` \| `whatsapp` \| `github` \| `portal` \| `scheduler` \| `external_agent` \| `internal_agent` \| … |
+  | `source` | **where the message ORIGINATED** (the primary identity): `slack` \| `telegram` \| `github` \| `portal` \| `scheduler` \| `external_agent` \| `internal_agent` \| … |
   | `transport` | **the delivery middleware** that carried it into the inbox — `webhook` \| `polling_script` \| `portal`. Set **only when distinct** from the source; omitted when the source already says how it arrived (so the two never duplicate). |
   | `channel` | delivery target (chat/DM id). **Bridge-internal — never write it.** |
   | `user_id` | platform user id (identity). **Bridge-internal — never write it.** |
   | `handle` | human-readable @display handle (also shown in the `content` prefix) |
   | `role` | `owner` or `member` — an **identity label only** (no permission gate) |
 
-  Examples: a WhatsApp message → `{source: "whatsapp", transport: "webhook"}`;
+  Examples: a GitHub event → `{source: "github", transport: "webhook"}`;
   a GitHub push → `{source: "github", transport: "webhook"}`; a Slack DM →
   `{source: "slack", transport: "polling_script"}`; a portal command →
   `{source: "portal"}` (no transport — it would just duplicate the source).

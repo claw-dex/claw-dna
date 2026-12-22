@@ -34,14 +34,13 @@ import uuid
 # ``source`` = where the message ORIGINATED (the meaningful "who/what sent it").
 # ``transport`` = the technical middleware that DELIVERED it into the inbox,
 # recorded only when it is distinct from the source. They must NOT duplicate
-# each other: e.g. a GitHub or WhatsApp message arriving via the webhook
-# receiver is {source: "github"|"whatsapp", transport: "webhook"}, whereas a
+# each other: e.g. a GitHub event arriving via the webhook
+# receiver is {source: "github", transport: "webhook"}, whereas a
 # Slack DM or a portal write needs no transport (the source says it all).
 # Both are documentation aids; unknown values still pass through unchanged.
 SOURCES = (
     "slack",
     "telegram",
-    "whatsapp",
     "github",
     "portal",
     "scheduler",
@@ -71,11 +70,11 @@ def make_from(
 ) -> dict:
     """Build a structured ``from`` object, dropping empty values.
 
-    ``source``     — where the message ORIGINATED (slack, telegram, whatsapp,
+    ``source``     — where the message ORIGINATED (slack, telegram,
                      github, portal, scheduler, external_agent, …). The primary
                      identity field.
     ``transport``  — the delivery middleware, set ONLY when distinct from the
-                     source (e.g. ``"webhook"`` for github/whatsapp arriving via
+                     source (e.g. ``"webhook"`` for github arriving via
                      the webhook receiver). Omit it when the source already says
                      how the message arrived — the two must not duplicate.
     ``channel``    — delivery target (chat/DM id). Bridge-internal; never shown
@@ -213,7 +212,7 @@ def msg_hash(msg: dict) -> str:
     """Stable 16-char hash of a message dict (full-dict content hash).
 
     Canonical implementation shared by every bridge (previously duplicated in
-    slack_bridge / telegram_bridge / whatsapp_bridge_handler).
+    slack_bridge / telegram_bridge).
     """
     key = json.dumps(msg, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(key.encode()).hexdigest()[:16]
@@ -243,7 +242,7 @@ def dedup_key(msg: dict) -> str:
 #
 # Shape: ``{ "<msg_id>": {"from": <from dict>, "origin_ref": <str>} }``
 # ``origin_ref`` is the platform-native message handle (Slack ts, Telegram
-# message_id, WhatsApp message id) used for threaded replies.
+# message_id) used for threaded replies.
 
 
 def record_origin(store: dict, *, msg_id: str, from_obj: dict, origin_ref=None) -> None:

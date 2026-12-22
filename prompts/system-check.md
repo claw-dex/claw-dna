@@ -29,7 +29,7 @@ Also inspect:
 ## 2. Public webhook probe
 
 The webhook endpoints MUST be public and unauthenticated so external services
-(e.g. Meta, the WhatsApp bridge) can deliver events. Verify this from the
+(e.g. GitHub, CI) can deliver events. Verify this from the
 outside:
 
 1. Read the configured public hostname:
@@ -43,7 +43,6 @@ outside:
    should be live:
    ```
    curl -sS -o /dev/null -D - <public_url>/webhook/
-   curl -sS -o /dev/null -D - <public_url>/webhook/whatsapp-bridge
    ```
 
 3. Validate each response:

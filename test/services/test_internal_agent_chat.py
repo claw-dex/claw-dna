@@ -476,7 +476,7 @@ def test_send_reply_agent_needs_human_mirrors_to_main_outbox(
     Mirrors the behaviour of external_agent_api.py:708-731 — the mirrored
     entry has type='needs_human' (no agent_ prefix) and content prefixed
     with `[from internal agent <name>] ...` so existing Telegram /
-    WhatsApp channels surface it without main-agent intervention.
+    Slack channels surface it without main-agent intervention.
     """
     iac = patch_iac_paths
     h = _make_handler(iac)

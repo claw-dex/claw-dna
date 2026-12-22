@@ -61,7 +61,7 @@ Background sweeper:
       agent_needs_human) so the main agent can tell forwarded entries apart
       from native inbox types. Entries whose original type is "needs_human"
       are ALSO mirrored into /agent/messages/outbox.json (kept as type
-      "needs_human" so existing Telegram / WhatsApp / etc. channels pick
+      "needs_human" so existing Telegram / Slack / etc. channels pick
       them up). Forwarded entries are then cleared and archived to
       messages/external/<name>/outbox_history.json.
     - Archives read inbox entries whose read_at is older than 10 minutes
@@ -731,7 +731,7 @@ def _sweep_once() -> None:
             continue
 
         # Mirror needs_human entries into the main outbox so the existing
-        # human-notification channels (Telegram / WhatsApp / etc.) pick them
+        # human-notification channels (Telegram / Slack / etc.) pick them
         # up. Best-effort: if the outbox write fails, the message is still
         # in the main inbox and will be re-tried by the agent on next cycle.
         needs_human_items = [

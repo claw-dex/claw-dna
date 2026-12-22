@@ -1766,7 +1766,7 @@ def _process_incoming(client, event, ctx, is_mention=False) -> None:
     # Resolve the display name (network) outside the lock.
     username = get_user_name(client, user_id, ctx["user_name_cache"])
 
-    # --- Authorization decision (owner auto-discovery, WhatsApp-style) ---
+    # --- Authorization decision (owner auto-discovery) ---
     # Mutate chat_ids under the lock; collect slow side effects to run after.
     authorized, welcome, keepass_writes = _decide_authorization(
         ctx, channel, user_id, username, raw_text, is_dm

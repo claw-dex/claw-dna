@@ -1145,7 +1145,7 @@ def _build_send_reply_handler(session_name: str, cfg: dict):
                 return _err("locked_json_rw failed; see service logs")
 
         # Mirror agent_needs_human and agent_response into the main outbox so
-        # the existing human-notification channels (Telegram / WhatsApp / etc.)
+        # the existing human-notification channels (Telegram / Slack / etc.)
         # and the main agent pick them up.  agent_error and agent_info are
         # delivered to the target inbox only.  The primary delivery has already
         # succeeded; a failed mirror is surfaced but does NOT fail the tool call.

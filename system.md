@@ -58,7 +58,7 @@ You may use same strategy to filter by other fields as well.
 ### Replying to a specific user (multi-user)
 
 Inbox messages can come from different people (owner + owner-granted members)
-across Slack / Telegram / WhatsApp. Each inbox message carries:
+across Slack / Telegram. Each inbox message carries:
 
 - `id` — a stable unique id for that message.
 - `from` — a structured sender identity: `{source, transport, channel, user_id, handle, role}`.

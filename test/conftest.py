@@ -79,14 +79,12 @@ def agent_root(tmp_path: Path) -> Path:
         "messages",
         "messages/external",
         "messages/bridge/telegram",
-        "messages/bridge/whatsapp",
         "messages/bridge/slack",
         "memory",
         "memory/heartbeats",
         "memory/logs",
         "workspace/upload",
         "workspace/telegram",
-        "workspace/whatsapp",
         "workspace/slack",
     ):
         (tmp_path / sub).mkdir(parents=True, exist_ok=True)
@@ -143,7 +141,6 @@ def frozen_now(monkeypatch):
         "scheduler_daemon",
         "telegram_bridge",
         "slack_bridge",
-        "webhook.whatsapp_bridge_handler",
         "webhook_receiver",
     )
 
@@ -255,24 +252,6 @@ def patch_telegram_paths(monkeypatch, agent_root, patch_shared_paths):
     # Reset the cached heartbeat so tests get a clean read.
     monkeypatch.setattr(tb, "_heartbeat_cache", {"mtime": 0.0, "value": None})
     return tb
-
-
-@pytest.fixture
-def patch_whatsapp_paths(monkeypatch, agent_root, patch_shared_paths):
-    from webhook import whatsapp_bridge_handler as wa
-
-    monkeypatch.setattr(wa, "BASE", agent_root)
-    monkeypatch.setattr(wa, "STATE_FILE", agent_root / "memory" / "whatsapp_state.json")
-    monkeypatch.setattr(wa, "INBOX_FILE", agent_root / "messages" / "inbox.json")
-    monkeypatch.setattr(wa, "OUTBOX_FILE", agent_root / "messages" / "outbox.json")
-    bridge_dir = agent_root / "messages" / "bridge" / "whatsapp"
-    monkeypatch.setattr(wa, "BRIDGE_DIR", bridge_dir)
-    monkeypatch.setattr(wa, "INBOX_HISTORY_FILE", bridge_dir / "inbox_history.json")
-    monkeypatch.setattr(wa, "OUTBOX_HISTORY_FILE", bridge_dir / "outbox_history.json")
-    monkeypatch.setattr(wa, "CHAT_HISTORY_FILE", bridge_dir / "chat_history.json")
-    monkeypatch.setattr(wa, "STATE_JSON", agent_root / "memory" / "state.json")
-    monkeypatch.setattr(wa, "MEDIA_DIR", agent_root / "workspace" / "whatsapp")
-    return wa
 
 
 @pytest.fixture

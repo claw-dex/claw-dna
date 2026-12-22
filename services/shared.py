@@ -2,8 +2,8 @@
 
 Provides atomic JSON file operations with proper file locking to prevent
 data corruption when multiple services write to the same files concurrently
-(e.g., inbox.json written by telegram_bridge, github_watcher, webhook_receiver,
-and webhook_receiver's whatsapp sub-handler).
+(e.g., inbox.json written by telegram_bridge, slack_bridge, and
+webhook_receiver).
 """
 
 from __future__ import annotations
@@ -216,7 +216,7 @@ def write_to_outbox(items: list, *, outbox_file: Path | None = None) -> bool:
 
     Mirrors write_to_inbox but for the outbox. Prevents data loss when
     multiple writers (health-notify, outbox-manager, cycle-close) and
-    readers (telegram_bridge, whatsapp_bridge_handler) access outbox.json
+    readers (telegram_bridge, slack_bridge) access outbox.json
     concurrently.
 
     Returns True on success, False on failure.

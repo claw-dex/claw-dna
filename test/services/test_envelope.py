@@ -17,7 +17,7 @@ def test_make_from_source_primary_drops_empty():
 
 def test_make_from_with_distinct_transport():
     out = e.make_from(
-        "whatsapp",
+        "github",
         transport="webhook",
         channel="123",
         user_id="456",
@@ -25,7 +25,7 @@ def test_make_from_with_distinct_transport():
         role="member",
     )
     assert out == {
-        "source": "whatsapp",
+        "source": "github",
         "transport": "webhook",
         "channel": "123",
         "user_id": "456",
