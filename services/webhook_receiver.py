@@ -195,13 +195,15 @@ class WebhookHandler(BaseHTTPRequestHandler):
         handler = _find_handler(parsed.path)
         if handler is None:
             return False
+        # Read the body first: a stalled client must not hold the lock.
         try:
-            # Read the body first: a stalled client must not hold the lock.
             self.rfile = io.BytesIO(self._read_body())
-            with _HANDLER_LOCK:
-                handler.handle(self)
         except TimeoutError:
             self._drop_stalled_client()
+            return True
+        try:
+            with _HANDLER_LOCK:
+                handler.handle(self)
         except Exception as e:
             log.error(
                 f"Sub-handler {type(handler).__name__} failed on "

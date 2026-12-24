@@ -673,3 +673,14 @@ def test_sweep_survives_bad_ids_and_bad_agents(patch_eaa_paths, monkeypatch):
     eaa._sweep_once()
     assert [f["from"]["handle"] for f in forwarded] == ["a", "c"]
     assert json.loads(eaa._agent_outbox("a").read_text()) == []
+
+
+def test_simultaneous_uploads_do_not_overwrite_each_other(patch_eaa_paths, frozen_now):
+    from concurrent.futures import ThreadPoolExecutor
+
+    bodies = [str(n).encode() for n in range(20)]
+    with ThreadPoolExecutor(20) as pool:
+        paths = list(
+            pool.map(lambda b: patch_eaa_paths._save_upload("a", "f.txt", b), bodies)
+        )
+    assert [p.read_bytes() for p in paths] == bodies

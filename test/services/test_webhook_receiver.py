@@ -348,3 +348,20 @@ def test_stalled_client_does_not_block_others(
         server.shutdown()
         server.server_close()
     assert errors == []  # must not trigger a self-heal cycle
+
+
+def test_subhandler_own_timeout_is_reported_as_an_error(
+    monkeypatch, patch_webhook_receiver_paths
+):
+    wr = patch_webhook_receiver_paths
+    errors = []
+
+    class _Slow(_Stub):
+        def handle(self, req):
+            raise TimeoutError("upstream API")
+
+    _swap_handlers(monkeypatch, wr, [_Slow("/x")])
+    monkeypatch.setattr(wr, "surface_error", lambda *a, **kw: errors.append(a))
+    req = _make_handler(wr, path="/x")
+    assert req._dispatch_to_subhandler() is True
+    assert len(errors) == 1

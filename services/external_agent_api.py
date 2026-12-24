@@ -493,18 +493,17 @@ def _save_upload(agent_name: str, filename: str, body: bytes) -> Path:
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     stamped_name = f"{ts}_{filename}"
     target = target_dir / stamped_name
-    if target.exists():
-        stem = target.stem
-        suffix = target.suffix
-        n = 2
-        while True:
-            candidate = target_dir / f"{stem}-{n}{suffix}"
-            if not candidate.exists():
-                target = candidate
-                break
+    stem, suffix = target.stem, target.suffix
+    n = 1
+    while True:
+        try:
+            # "x" fails if the file exists, also when two uploads run at once.
+            with target.open("xb") as f:
+                f.write(body)
+            break
+        except FileExistsError:
             n += 1
-
-    target.write_bytes(body)
+            target = target_dir / f"{stem}-{n}{suffix}"
     return target
 
 
