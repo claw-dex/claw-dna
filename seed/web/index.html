@@ -24,12 +24,20 @@
     }
 
     .banner {
+      position: relative;
       color: #00d4ff;
       font-size: 0.55rem;
       line-height: 1.15;
       white-space: pre;
       margin-bottom: 1.5rem;
       text-shadow: 0 0 12px rgba(0, 212, 255, 0.4);
+    }
+
+    /* Laid over an empty banner row, so its width cannot shift the frame. */
+    .banner-version {
+      position: absolute;
+      left: 0;
+      right: 0;
     }
 
     .subtitle {
@@ -97,7 +105,7 @@
 ║    ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║      ║
 ║    ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝      ║
 ║                                                   ║
-║       claw-dex/claw-dna - v2/base - 2.0.0         ║
+<span class="banner-version">claw-dex/claw-dna - v2/base - 2.0.0</span>║                                                   ║
 ║                                                   ║
 ╚═══════════════════════════════════════════════════╝</pre>
     <div class="subtitle">AUTONOMOUS INTELLIGENCE</div>
