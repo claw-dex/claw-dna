@@ -32,22 +32,38 @@ fail()    { echo -e "  ${RED}✘${NC} $1"; }
 info()    { echo -e "  ${DIM}→${NC} $1"; }
 warn()    { echo -e "  ${YELLOW}⚠${NC} $1"; }
 
+DNA_LABEL="claw-dex/claw-dna - v2/base - 2.0.0"
+
+# The frame widens when DNA_LABEL is longer than the logo.
 banner() {
+    local art_width=44 inner=51 bar line
+    [ $(( ${#DNA_LABEL} + 4 )) -le "$inner" ] || inner=$(( ${#DNA_LABEL} + 4 ))
+    bar=$(printf '%*s' "$inner" '')
+
+    # _row TEXT WIDTH: one framed line. WIDTH is passed in because ${#TEXT}
+    # counts bytes for the logo when the locale is not UTF-8.
+    _row() {
+        local left=$(( (inner - $2) / 2 ))
+        printf '    ║%*s%s%*s║\n' "$left" '' "$1" $(( inner - $2 - left )) ''
+    }
+
     echo -e "${CYAN}"
-    cat << 'EOF'
-    ╔═══════════════════════════════════════════════════╗
-    ║                                                   ║
-    ║     █████╗  ██████╗ ███████╗███╗   ██╗████████╗   ║
-    ║    ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝   ║
-    ║    ███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║      ║
-    ║    ██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║      ║
-    ║    ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║      ║
-    ║    ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝      ║
-    ║                                                   ║
-    ║       claw-dex/claw-dna - v2/base - 2.0.0         ║
-    ║                                                   ║
-    ╚═══════════════════════════════════════════════════╝
+    echo "    ╔${bar// /═}╗"
+    _row "" 0
+    while IFS= read -r line; do
+        _row "$line" "$art_width"
+    done << 'EOF'
+ █████╗  ██████╗ ███████╗███╗   ██╗████████╗
+██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝
+███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║   
+██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║   
+██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║   
+╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝   
 EOF
+    _row "" 0
+    _row "$DNA_LABEL" ${#DNA_LABEL}
+    _row "" 0
+    echo "    ╚${bar// /═}╝"
     echo -e "${NC}"
 }
 

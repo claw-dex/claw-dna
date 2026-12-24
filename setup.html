@@ -39,21 +39,27 @@
       padding: 2rem;
     }
 
+    /* The frame is a border, so it grows with the name and version. */
     .banner {
-      position: relative;
+      display: inline-block;
+      max-width: 100%;
+      padding: 0.8rem 1.4rem;
+      border: 3px double #00d4ff;
       color: #00d4ff;
+      font-family: monospace;
       font-size: 0.55rem;
       line-height: 1.15;
-      white-space: pre;
+      overflow-wrap: anywhere;
       margin-bottom: 1.5rem;
       text-shadow: 0 0 12px rgba(0, 212, 255, 0.4);
+      box-shadow: 0 0 12px rgba(0, 212, 255, 0.2);
     }
 
-    /* Laid over an empty banner row, so its width cannot shift the frame. */
-    .banner-version {
-      position: absolute;
-      left: 0;
-      right: 0;
+    .banner-art {
+      display: inline-block;
+      font: inherit;
+      text-align: left;
+      margin-bottom: 0.6rem;
     }
 
     .title {
@@ -140,19 +146,16 @@
 </head>
 <body>
   <div class="container">
-    <pre class="banner" aria-hidden="true">
-╔═══════════════════════════════════════════════════╗
-║                                                   ║
-║     █████╗  ██████╗ ███████╗███╗   ██╗████████╗   ║
-║    ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝   ║
-║    ███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║      ║
-║    ██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║      ║
-║    ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║      ║
-║    ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝      ║
-║                                                   ║
-<span class="banner-version">claw-dex/claw-dna - v2/base - 2.0.0</span>║                                                   ║
-║                                                   ║
-╚═══════════════════════════════════════════════════╝</pre>
+    <div class="banner" aria-hidden="true">
+      <pre class="banner-art">
+ █████╗  ██████╗ ███████╗███╗   ██╗████████╗
+██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝
+███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║
+██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║
+██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║
+╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝</pre>
+      <div>claw-dex/claw-dna - v2/base - 2.0.0</div>
+    </div>
 
     <div class="title">WELCOME — FIRST RUN SETUP</div>
 
