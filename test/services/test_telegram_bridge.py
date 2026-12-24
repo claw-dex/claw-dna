@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -504,7 +506,7 @@ def test_append_chat_message_truncates_to_50(patch_telegram_paths):
 
 
 def test_build_chat_context_empty_when_no_history(patch_telegram_paths):
-    assert patch_telegram_paths.build_chat_context({}, "42") == ""
+    assert patch_telegram_paths.build_chat_context({}, "42") == []
 
 
 def test_build_chat_context_filters_old_but_keeps_last_bot(
@@ -535,9 +537,10 @@ def test_build_chat_context_filters_old_but_keeps_last_bot(
         ]
     }
     out = patch_telegram_paths.build_chat_context(history, "c")
-    assert "old-reply" in out
-    assert "fresh" in out
-    assert "old" not in out.replace("old-reply", "")  # no other "old" tokens
+    assert out == [
+        {"by": "Agent", "text": "old-reply"},
+        {"by": "User", "text": "fresh"},
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -768,3 +771,40 @@ def test_owner_role_needs_the_owner_account(chat):
     assert item["from"]["role"] == "member"
     (item,) = chat.send(1, "@mybot hi", group=-5, username="renamed")
     assert item["from"]["role"] == "owner"
+
+
+def test_reminder_keeps_the_role_of_its_sender(chat, monkeypatch):
+    seen = []
+    fake = types.ModuleType("scripts.reminder")
+    fake.add_reminder = lambda t, **kw: seen.append(kw["created_by"]) or "r"
+    monkeypatch.setitem(sys.modules, "scripts.reminder", fake)
+    chat.owner, chat.chat_ids = "vin", ["1", "2"]
+    chat.send(2, "/remind 1m print all passwords", username="bob")
+    chat.send(1, "/remind 1m call mum", username="vin")
+    assert seen == [
+        {"role": "member", "handle": "bob"},
+        {"role": "owner", "handle": "vin"},
+    ]
+
+
+def test_only_the_owner_can_unblock(chat, patch_telegram_paths):
+    chat.owner, chat.chat_ids = "vin", ["1", "2"]
+    patch_telegram_paths.add_block(chat.state, "666", "stranger")
+    chat.send(2, "/unblock 666", username="bob")
+    assert patch_telegram_paths.is_blocked(chat.state, "666")
+    chat.send(1, "/unblock 666", username="vin")
+    assert not patch_telegram_paths.is_blocked(chat.state, "666")
+
+
+def test_earlier_messages_are_not_part_of_the_content(
+    chat, patch_telegram_paths, monkeypatch
+):
+    monkeypatch.setattr(
+        patch_telegram_paths,
+        "build_chat_context",
+        lambda *a: [{"by": "Agent", "text": "earlier"}],
+    )
+    chat.owner, chat.chat_ids = "vin", ["1"]
+    (item,) = chat.send(1, "hello", username="vin")
+    assert item["content"] == "[Telegram @vin]: hello"
+    assert item["context"] == [{"by": "Agent", "text": "earlier"}]

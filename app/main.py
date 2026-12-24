@@ -133,6 +133,7 @@ def _session_secret() -> str:
     return secrets.token_hex(32)
 
 
+PORTAL_PORT = 8081  # uvicorn, see bootstrap.sh; Caddy listens on 8080
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -143,6 +144,36 @@ def _is_private_name(host: str) -> bool:
         return True
     except ValueError:
         return "." not in host or host.endswith((".localhost", ".local", ".internal"))
+
+
+def _unknown_address(netloc: str):
+    return PlainTextResponse(
+        f"Blocked: {netloc} is not a known address of this portal. Run this in "
+        "the agent container, then try again: uv run python "
+        f"scripts/portal_config.py hostname --set http://{netloc}",
+        status_code=403,
+    )
+
+
+def _host_guard(req):
+    """Block websites that reach the portal without passing Caddy's login.
+
+    A page opened in a browser inside the container can point its own domain at
+    127.0.0.1 (DNS rebinding) and then read and write the portal directly on its
+    port. Its requests still carry that domain as ``Host``, which a page cannot
+    change. Requests through Caddy carry the address Caddy was reached on.
+    """
+    host = (req.headers.get("host") or "").lower()
+    if not host.endswith(f":{PORTAL_PORT}"):
+        return None
+    if _is_private_name(urlsplit(f"//{host}").hostname or ""):
+        return None
+    try:
+        if host == public_hostname():
+            return None
+    except Exception:
+        pass
+    return _unknown_address(host)
 
 
 def _csrf_guard(req):
@@ -190,12 +221,7 @@ def _csrf_guard(req):
         and not _is_private_name(urlsplit(source).hostname or "")
         and not portal_config.login_enabled()
     ):
-        return PlainTextResponse(
-            f"Blocked: {netloc} is not a known address of this portal. Run this in "
-            "the agent container, then try again: uv run python "
-            f"scripts/portal_config.py hostname --set http://{netloc}",
-            status_code=403,
-        )
+        return _unknown_address(netloc)
     return None
 
 
@@ -221,6 +247,9 @@ def _setup_guard(req):
 hdrs = (
     Meta(name="viewport", content="width=device-width, initial-scale=1"),
     Base(href=BASE_PATH),
+    # Served from here, not from a CDN: these scripts act as the logged-in user.
+    Script(src="static/htmx.min.js"),  # htmx 2.0.7
+    Script(src="static/fasthtml.js"),  # fasthtml-js 1.0.13
     Link(rel="preconnect", href="https://fonts.googleapis.com"),
     Link(
         rel="stylesheet",
@@ -245,14 +274,16 @@ hdrs = (
 portal = FastHTML(
     hdrs=hdrs,
     pico=False,
-    htmx4=False,  # HTMX 2 semantics (hx-target inheritance, hx-swap-oob)
+    # The page loads its own copy of HTMX 2 (hx-target inheritance, hx-swap-oob).
+    htmx=False,
+    htmx4=False,
     canonical=False,
     surreal=False,
     secret_key=_session_secret(),
     session_cookie="portal_session",
     sess_path="/",
     title=PORTAL_TITLE,
-    before=[_csrf_guard, _setup_guard],
+    before=[_host_guard, _csrf_guard, _setup_guard],
 )
 rt = portal.route
 portal.static_route_exts(

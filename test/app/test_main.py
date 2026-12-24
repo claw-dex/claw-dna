@@ -131,6 +131,41 @@ class TestCrossSiteWrites:
         )
         assert r.status_code == expected
 
+    @pytest.mark.parametrize(
+        "host, expected",
+        [
+            # A page in the agent's own browser, re-pointed at 127.0.0.1: it
+            # reaches the portal without passing Caddy, so no login is asked.
+            ("evil.example:8081", 403),
+            ("127.0.0.1:8081", 200),
+            ("localhost:8081", 200),
+        ],
+    )
+    @pytest.mark.parametrize("method", ["GET", "POST"])
+    def test_dns_rebinding_past_the_login(
+        self, client, monkeypatch, method, host, expected
+    ):
+        monkeypatch.setattr(main.portal_config, "login_enabled", lambda: True)
+        headers = {"Host": host}
+        if method == "POST":
+            r = client.post(
+                self.PATH,
+                data=self.DATA,
+                headers=headers | {"Origin": f"http://{host}"},
+            )
+        else:
+            r = client.get("/app/", headers=headers)
+        assert r.status_code == expected
+
+    def test_public_url_on_the_portal_port_is_allowed(self, client, sandbox):
+        cfg = sandbox / "memory" / "portal_config.json"
+        cfg.write_text('{"public_url": "http://agent.example.org:8081"}')
+        try:
+            r = client.get("/app/", headers={"Host": "agent.example.org:8081"})
+        finally:
+            cfg.unlink()
+        assert r.status_code == 200
+
     def test_https_domain_needs_no_setup(self, client, monkeypatch):
         monkeypatch.setattr(main.portal_config, "login_enabled", lambda: False)
         host = "portal.example.com"
@@ -185,3 +220,14 @@ def test_shutdown_hooks_run_on_lifespan_exit(monkeypatch):
     with TestClient(server.asgi):
         pass
     assert calls == ["chat"]
+
+
+def test_page_loads_no_script_from_another_site(client):
+    """A script from a CDN would run as the logged-in portal user."""
+    import re
+
+    sources = re.findall(r'<script[^>]*\ssrc="([^"]+)"', client.get("/app/").text)
+    assert "static/htmx.min.js" in sources
+    assert [s for s in sources if "//" in s] == []
+    for src in sources:
+        assert client.get(f"/app/{src}").status_code == 200

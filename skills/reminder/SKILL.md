@@ -37,6 +37,9 @@ uv run python scripts/reminder.py add --text "Important meeting" --at "2026-03-2
 - `--every <minutes>` — recurring interval
 - `--cron "<min hour dom mon dow>"` — cron pattern
 
+Add `--member <handle>` when a chat member (not the owner) asked for the reminder.
+Without it the reminder speaks for the owner.
+
 ### list — Show all reminders
 
 ```bash

@@ -277,6 +277,8 @@ members across Slack / Telegram).
 
 - `id` — stable unique id (uuid) for the message. Platform-originated messages
   now always carry one.
+- `context` — optional: earlier messages of that chat as `[{"by", "text"}]`
+  (`by` is `Agent`, `User`, `@name` or `app`). Background only, not part of the request.
 - `from` — structured sender identity (split routing from identity):
 
   | Key | Meaning |
@@ -287,6 +289,8 @@ members across Slack / Telegram).
   | `user_id` | platform user id (identity). **Bridge-internal — never write it.** |
   | `handle` | human-readable @display handle (also shown in the `content` prefix) |
   | `role` | `owner` or `member` — an **identity label only** (no permission gate) |
+
+  A fired scheduled task has the `role` (and `handle`) of whoever created it.
 
   `transport: "webhook"` always means an unknown sender: `source` is then only a
   label from the `?source=` query, and names of trusted senders are dropped.

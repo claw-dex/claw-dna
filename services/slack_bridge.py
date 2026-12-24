@@ -68,6 +68,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -504,65 +505,14 @@ def append_chat_message(history: dict, chat_id: str, role: str, text: str):
     history[chat_id] = history[chat_id][-50:]
 
 
-def build_chat_context(history: dict, chat_id: str) -> str:
-    """Build a conversation context string from recent chat history.
-
-    Rules:
-    - Up to 10 messages
-    - Up to 24 hours old
-    - Always include the last bot message if within 24h
-    """
-    messages = history.get(chat_id, [])
-    if not messages:
-        return ""
-
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=24)
-
-    # Find the last bot message (regardless of age)
-    last_bot = None
-    for m in reversed(messages):
-        if m["role"] == "bot":
-            last_bot = m
-            break
-
-    # Filter to last 24 hours
-    recent = []
-    for m in messages:
-        try:
-            ts = datetime.fromisoformat(m["timestamp"])
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            if ts >= cutoff:
-                recent.append(m)
-        except (KeyError, ValueError):
-            continue
-
-    # Always include the last bot reply even if older than 24h
-    if last_bot and last_bot not in recent:
-        recent.insert(0, last_bot)
-
-    if not recent:
-        return ""
-
-    # Take last 10
-    selected = recent[-10:]
-
-    # Ensure last bot message is included
-    if last_bot and last_bot not in selected:
-        selected = [last_bot] + selected[-9:]
-
-    lines = []
-    for m in selected:
-        label = "User" if m["role"] == "user" else "Agent"
-        lines.append(f"<message>{label}: {m['text']}</message>")
-
-    return "\n".join(lines)
-
-
 def fetch_slack_thread_context(
-    client, channel: str, event: dict, bot_user_id: str, limit: int = 10
-) -> str:
+    client,
+    channel: str,
+    event: dict,
+    bot_user_id: str,
+    user_names: dict | None = None,
+    limit: int = 10,
+) -> list[dict]:
     """Fetch up to *limit* past messages from the Slack thread the user sent in.
 
     - If the event has a ``thread_ts`` it is a reply inside a thread;
@@ -571,9 +521,9 @@ def fetch_slack_thread_context(
       the channel/DM (the top-level conversation).
 
     The current message itself is excluded (it hasn't been written yet).
-    Bot/app messages are labelled ``Agent``; human messages are labelled
-    ``User``.  Returns an empty string on any API error or when there is no
-    prior context.
+    Each entry is ``{"by": ..., "text": ...}``: this bot is ``Agent``, a person is
+    ``@name`` and any other bot is ``app``, because apps quote other people.
+    Returns an empty list on any API error or when there is no prior context.
     """
     thread_ts = event.get("thread_ts")
     current_ts = event.get("ts", "")
@@ -598,9 +548,10 @@ def fetch_slack_thread_context(
             raw_messages = list(reversed(raw_messages))
     except Exception as e:
         log.debug(f"fetch_slack_thread_context API call failed: {e}")
-        return ""
+        return []
 
-    lines = []
+    names = {} if user_names is None else user_names
+    messages = []
     for msg in raw_messages:
         # Skip the current message (it's the one the user just sent).
         if msg.get("ts") == current_ts:
@@ -645,16 +596,16 @@ def fetch_slack_thread_context(
         if not msg_text:
             continue
 
-        # Determine role: bot/app messages are "Agent", humans are "User".
-        if msg.get("bot_id") or msg.get("user") == bot_user_id:
-            label = "Agent"
+        if bot_user_id and msg.get("user") == bot_user_id:
+            by = "Agent"
+        elif msg.get("bot_id") or not msg.get("user"):
+            by = "app"
         else:
-            label = "User"
-        lines.append(f"<message>{label}: {msg_text}</message>")
+            by = f"@{get_user_name(client, msg['user'], names)}"
+        messages.append({"by": by, "text": msg_text})
 
     # Keep only the last *limit* messages.
-    selected = lines[-limit:]
-    return "\n".join(selected)
+    return messages[-limit:]
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +684,17 @@ def _media_type_for(file_obj: dict) -> str:
     return "document"
 
 
+def _is_slack_url(url: str) -> bool:
+    """True if *url* is on Slack itself, so it may be sent the bot token."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" and (parts.hostname or "").endswith(
+        (".slack.com", ".slack-gov.com")
+    )
+
+
 def download_slack_file(token: str, file_obj: dict, chat_id: str) -> str | None:
     """Download a Slack file to /agent/workspace/slack/{chat_id}/.
 
@@ -741,6 +703,10 @@ def download_slack_file(token: str, file_obj: dict, chat_id: str) -> str | None:
     """
     url = file_obj.get("url_private_download") or file_obj.get("url_private")
     if not url:
+        return None
+    if not _is_slack_url(url):
+        # A file from another service (e.g. Google Drive) only links there.
+        log.warning(f"Not downloading file {file_obj.get('id')}: not stored on Slack")
         return None
 
     dest_dir = MEDIA_DIR / chat_id
@@ -1250,7 +1216,11 @@ def handle_services_command(client, channel: str, chat_history: dict) -> None:
 
 
 def handle_remind_command(
-    client, channel: str, chat_history: dict, args: list[str]
+    client,
+    channel: str,
+    chat_history: dict,
+    args: list[str],
+    sender: dict | None = None,
 ) -> None:
     """Handle remind <duration> <text> — create a one-time reminder."""
     if len(args) < 2:
@@ -1293,7 +1263,9 @@ def handle_remind_command(
     try:
         from scripts.reminder import add_reminder
 
-        rid = add_reminder(reminder_text, at=fire_at)
+        rid = add_reminder(
+            reminder_text, at=fire_at, created_by=sender or {"role": "member"}
+        )
     except Exception as e:
         rid = None
         log.error(f"remind error: add_reminder raised {e}")
@@ -1456,9 +1428,17 @@ ALLOWED_HEARTBEAT_ARGS = {"--agent-sleep"}
 
 
 def dispatch_command(
-    client, channel: str, command: str, args: list[str], chat_history: dict
+    client,
+    channel: str,
+    command: str,
+    args: list[str],
+    chat_history: dict,
+    sender: dict | None = None,
 ) -> None:
-    """Route a parsed command to its handler. *command* has no leading slash."""
+    """Route a parsed command to its handler. *command* has no leading slash.
+
+    *sender* is ``{"role": ..., "handle": ...}``; without it, a member.
+    """
     if command in ("help", "start"):
         handle_help_command(client, channel, chat_history)
     elif command == "status":
@@ -1488,7 +1468,7 @@ def dispatch_command(
     elif command == "today":
         handle_today_command(client, channel, chat_history)
     elif command == "remind":
-        handle_remind_command(client, channel, chat_history, args)
+        handle_remind_command(client, channel, chat_history, args, sender)
     elif command == "note":
         handle_note_command(client, channel, chat_history, args)
     elif command == "notes":
@@ -1506,20 +1486,18 @@ def dispatch_command(
 # ---------------------------------------------------------------------------
 
 
-def build_inbox_content(
-    username: str, text: str, attachments: list[dict], context: str
-) -> str:
+def build_inbox_content(username: str, text: str, attachments: list[dict]) -> str:
     """Assemble the inbox `content` string for an incoming Slack message."""
-    base_content = f"[Slack @{username}]: {text}" if text else f"[Slack @{username}]:"
+    content = f"[Slack @{username}]: {text}" if text else f"[Slack @{username}]:"
     if attachments:
         attachment_lines = "\n".join(f"- {a['type']}: {a['path']}" for a in attachments)
-        base_content += f"\n[Attachments]\n{attachment_lines}"
-    if context:
-        return (
-            "[Previous conversation context]\n"
-            f"{context}\n[End of context]\n\n[New message]\n{base_content}"
-        )
-    return base_content
+        content += f"\n[Attachments]\n{attachment_lines}"
+    return content
+
+
+def _sender_role(ctx: dict, user_id: str) -> str:
+    """The owner is whoever was auto-discovered first; everyone else is a member."""
+    return "owner" if user_id and user_id == ctx.get("owner_user_id") else "member"
 
 
 def _event_key(channel: str, event: dict) -> str:
@@ -1623,15 +1601,14 @@ def _ingest_message(
     in (up to 10 past messages) instead of from the local in-memory history.
     """
     # Fetch thread context from Slack API (outside the lock — network call).
-    context = fetch_slack_thread_context(client, channel, event, ctx["bot_user_id"])
+    context = fetch_slack_thread_context(
+        client, channel, event, ctx["bot_user_id"], ctx["user_name_cache"]
+    )
 
     now_iso = datetime.now(timezone.utc).isoformat()
     with ctx["lock"]:
         chat_history = ctx["chat_history"]
-        content = build_inbox_content(username, text, attachments, context)
-        # role is an identity label only (no permission gating): the owner is
-        # whoever was auto-discovered first; everyone else is a member.
-        role = "owner" if user_id and user_id == ctx.get("owner_user_id") else "member"
+        content = build_inbox_content(username, text, attachments)
         # source="slack" (origin); transport="polling_script" — the slack bridge
         # polls Slack and writes the message into the inbox.
         from_obj = make_from(
@@ -1640,7 +1617,7 @@ def _ingest_message(
             channel=channel,
             user_id=user_id,
             handle=username,
-            role=role,
+            role=_sender_role(ctx, user_id),
         )
         inbox_item = {
             "type": "message",
@@ -1655,8 +1632,12 @@ def _ingest_message(
         msg_id = ensure_id(inbox_item)
         if attachments:
             inbox_item["attachments"] = attachments
+        if context:
+            # Its own field: other people's words must not look like this message.
+            inbox_item["context"] = context
 
-        if write_to_inbox([inbox_item]):
+        # processed_keys drops redeliveries; equal texts are separate messages.
+        if write_to_inbox([inbox_item], dedup=False):
             append_to_history([inbox_item], INBOX_HISTORY_FILE)
             append_chat_message(chat_history, channel, "user", text or "(media)")
             # Record id -> origin so an outbox `in_reply_to` resolves back to
@@ -1808,7 +1789,14 @@ def _process_incoming(client, event, ctx, is_mention=False) -> None:
         with lock:
             _mark_processed(ctx["state"], channel, event)
             save_state(ctx["state"])
-        dispatch_command(client, channel, command, args, ctx["chat_history"])
+        dispatch_command(
+            client,
+            channel,
+            command,
+            args,
+            ctx["chat_history"],
+            {"role": _sender_role(ctx, user_id), "handle": username},
+        )
         with lock:
             save_chat_history(ctx["chat_history"])
         return
@@ -2066,7 +2054,15 @@ def register_handlers(app, ctx) -> None:
                     )
                     return
                 dispatch_command(
-                    client, channel, command_name, args, ctx["chat_history"]
+                    client,
+                    channel,
+                    command_name,
+                    args,
+                    ctx["chat_history"],
+                    {
+                        "role": _sender_role(ctx, user_id),
+                        "handle": command.get("user_name") or user_id,
+                    },
                 )
                 with ctx["lock"]:
                     save_chat_history(ctx["chat_history"])
@@ -2173,7 +2169,12 @@ def _handle_assistant_message(client, payload, ctx, say, set_status, set_title) 
             save_state(ctx["state"])
         _safe_set_status(set_status, "on it…")
         dispatch_command(
-            _AssistantSayClient(say), channel, command, args, ctx["chat_history"]
+            _AssistantSayClient(say),
+            channel,
+            command,
+            args,
+            ctx["chat_history"],
+            {"role": _sender_role(ctx, user_id), "handle": username},
         )
         with ctx["lock"]:
             save_chat_history(ctx["chat_history"])

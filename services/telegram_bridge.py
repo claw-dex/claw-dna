@@ -666,8 +666,8 @@ def append_chat_message(history: dict, chat_id: str, role: str, text: str):
     history[chat_id] = history[chat_id][-50:]
 
 
-def build_chat_context(history: dict, chat_id: str) -> str:
-    """Build a conversation context string from recent chat history.
+def build_chat_context(history: dict, chat_id: str) -> list[dict]:
+    """Recent chat history as ``{"by": "User" | "Agent", "text": ...}`` entries.
 
     Rules:
     - Up to 10 messages
@@ -676,7 +676,7 @@ def build_chat_context(history: dict, chat_id: str) -> str:
     """
     messages = history.get(chat_id, [])
     if not messages:
-        return ""
+        return []
 
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=24)
@@ -705,7 +705,7 @@ def build_chat_context(history: dict, chat_id: str) -> str:
         recent.insert(0, last_bot)
 
     if not recent:
-        return ""
+        return []
 
     # Take last 10
     selected = recent[-10:]
@@ -714,12 +714,10 @@ def build_chat_context(history: dict, chat_id: str) -> str:
     if last_bot and last_bot not in selected:
         selected = [last_bot] + selected[-9:]
 
-    lines = []
-    for m in selected:
-        label = "User" if m["role"] == "user" else "Agent"
-        lines.append(f"<message>{label}: {m['text']}</message>")
-
-    return "\n".join(lines)
+    return [
+        {"by": "User" if m["role"] == "user" else "Agent", "text": m["text"]}
+        for m in selected
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1427,7 +1425,12 @@ def handle_services_command(
 
 
 def handle_remind_command(
-    token: str, from_chat: str, from_user: str, chat_history: dict, args: list[str]
+    token: str,
+    from_chat: str,
+    from_user: str,
+    chat_history: dict,
+    args: list[str],
+    role: str = "member",
 ) -> None:
     """Handle /remind <duration> <text> — create a one-time reminder.
 
@@ -1473,7 +1476,9 @@ def handle_remind_command(
     # Create reminder via direct import
     from scripts.reminder import add_reminder
 
-    rid = add_reminder(reminder_text, at=fire_at)
+    rid = add_reminder(
+        reminder_text, at=fire_at, created_by={"role": role, "handle": from_user}
+    )
 
     if rid:
         # Human-friendly duration label
@@ -1695,6 +1700,9 @@ def _process_authorized_message(
     hkey = history_key if history_key is not None else from_chat
     chat_type = msg.get("chat", {}).get("type", "private")
     group_chat = is_group_chat(chat_type)
+    # The owner is the first authorized account. Compare ids: anyone can take
+    # the owner's name.
+    role = "owner" if from_user_id and from_user_id == owner_id else "member"
 
     # Check for commands first
     if text and text.startswith("/"):
@@ -1757,7 +1765,9 @@ def _process_authorized_message(
             return
 
         if command == "/remind":
-            handle_remind_command(token, from_chat, from_user, chat_history, parts[1:])
+            handle_remind_command(
+                token, from_chat, from_user, chat_history, parts[1:], role
+            )
             return
 
         if command == "/note":
@@ -1769,6 +1779,10 @@ def _process_authorized_message(
             return
 
         if command == "/unblock":
+            if role != "owner":
+                text = "Only the owner can use /unblock."
+                tg(token, "sendMessage", chat_id=from_chat, text=text)
+                return
             handle_unblock_command(
                 token, from_chat, from_user, chat_history, state, parts[1:]
             )
@@ -1808,7 +1822,7 @@ def _process_authorized_message(
 
     # Build content string
     context = build_chat_context(chat_history, hkey)
-    base_content = (
+    content = (
         f"[Telegram @{from_user}]: {effective_text}"
         if effective_text
         else f"[Telegram @{from_user}]:"
@@ -1816,19 +1830,11 @@ def _process_authorized_message(
 
     if attachments:
         attachment_lines = "\n".join(f"- {a['type']}: {a['path']}" for a in attachments)
-        base_content += f"\n[Attachments]\n{attachment_lines}"
-
-    if context:
-        content = f"[Previous conversation context (last 24h)]\n{context}\n[End of context]\n\n[New message]\n{base_content}"
-    else:
-        content = base_content
+        content += f"\n[Attachments]\n{attachment_lines}"
 
     chat_text = effective_text or "(media)"
     append_chat_message(chat_history, hkey, "user", chat_text)
 
-    # The owner is the first authorized account. Compare ids: anyone can take
-    # the owner's name.
-    role = "owner" if from_user_id and from_user_id == owner_id else "member"
     # source="telegram" (origin); transport="polling_script" — the telegram
     # bridge long-polls Telegram and writes the message into the inbox.
     from_obj = make_from(
@@ -1852,6 +1858,9 @@ def _process_authorized_message(
     msg_id = ensure_id(inbox_item)
     if attachments:
         inbox_item["attachments"] = attachments
+    if context:
+        # Its own field: quoted text must not look like part of this message.
+        inbox_item["context"] = context
 
     inbox_items.append(inbox_item)
     # Record id -> origin so a reply resolves back to this user's chat.
@@ -2260,7 +2269,8 @@ def poll_updates_and_persist(
         token, state, owner_username, chat_ids, chat_history, bot_username
     )
     if items:
-        if write_to_inbox(items):
+        # Telegram delivers each update once; equal texts are separate messages.
+        if write_to_inbox(items, dedup=False):
             append_to_inbox_history(items)
             save_chat_history(chat_history)
         else:

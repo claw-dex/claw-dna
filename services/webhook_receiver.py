@@ -24,6 +24,10 @@ Optional secret:
   X-Hub-Signature-256; anything else gets 401. Sub-handlers do their own check, so
   use one for a service with another scheme (Stripe, Slack, ...).
 
+Limit:
+  Waiting events are capped at MAX_PENDING_CHARS in total; above that a sender
+  gets 429 until the agent has finished a cycle.
+
 Setup:
   Start via service manager:
     uv run python scripts/service_manager.py start webhook_receiver 8082 -- uv run python services/webhook_receiver.py
@@ -47,11 +51,13 @@ import threading
 from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
+import shared
 from envelope import SOURCES
-from shared import surface_error, write_to_inbox
+from shared import read_json_file, surface_error, write_to_inbox
 
 # --- Paths ---
 BASE = Path("/agent")
@@ -65,6 +71,10 @@ WEBHOOK_PORT = 8082
 MAX_BODY_SIZE = 1_048_576  # 1 MB
 REQUEST_TIMEOUT = 15  # seconds a client may stall before it is dropped
 INBOX_PART_MAX = 4096  # longest query, header list or body kept in the inbox
+# Every waiting event goes into the agent's next prompt. More than this and the
+# prompt would no longer fit, so further events get 429 until a cycle has run.
+MAX_PENDING_CHARS = 200_000
+LOG_MAX_BYTES = 20_000_000  # full payloads are logged; keep this file and 2 older
 
 # Headers that carry credentials: never logged, never put in the inbox.
 SENSITIVE_HEADERS = {
@@ -114,12 +124,15 @@ def _setup_logging():
     """
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     HEARTBEAT_DIR.mkdir(parents=True, exist_ok=True)
+    # The service manager saves this output to a file that is never rotated.
+    console = logging.StreamHandler(sys.stdout)
+    console.setLevel(logging.WARNING)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         handlers=[
-            logging.FileHandler(LOG_FILE),
-            logging.StreamHandler(sys.stdout),
+            RotatingFileHandler(LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=2),
+            console,
         ],
     )
 
@@ -136,6 +149,7 @@ HANDLERS: list = []
 # Requests run in threads, but sub-handlers run one at a time so they may keep
 # plain in-memory state.
 _HANDLER_LOCK = threading.Lock()
+_INBOX_LOCK = threading.Lock()  # room check and write belong together
 
 
 def _find_handler(path: str):
@@ -214,6 +228,17 @@ def _event_source(query: str) -> str | None:
     if not _SOURCE_RE.fullmatch(label) or label.lower() in _RESERVED_SOURCES:
         return None
     return label
+
+
+def _inbox_has_room(item: dict) -> bool:
+    waiting = [
+        i
+        for i in read_json_file(shared.INBOX_FILE, default=[]) or []
+        if isinstance(i, dict)
+        and isinstance(i.get("from"), dict)
+        and i["from"].get("transport") == "webhook"
+    ]
+    return len(json.dumps(waiting)) + len(json.dumps(item)) <= MAX_PENDING_CHARS
 
 
 def _clip(text: str) -> str:
@@ -364,9 +389,6 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 "client_address": self.client_address[0],
             }
 
-            # Log full payload to webhook_receiver.log as the audit trail
-            log.info(f"Webhook event: {json.dumps(record)}")
-
             # Sanitize payload into human-readable content string for inbox
             query_str = f"?{parsed.query}" if parsed.query else ""
 
@@ -405,7 +427,19 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 "priority": 3,
             }
 
-            success = write_to_inbox([inbox_item], dedup=False)
+            with _INBOX_LOCK:
+                if not _inbox_has_room(inbox_item):
+                    log.warning(
+                        f"Too many waiting events, refused one from "
+                        f"{self.client_address[0]}"
+                    )
+                    self._send_json(
+                        429, {"status": "error", "detail": "try again later"}
+                    )
+                    return
+                # Log full payload to webhook_receiver.log as the audit trail
+                log.info(f"Webhook event: {json.dumps(record)}")
+                success = write_to_inbox([inbox_item], dedup=False)
 
             if success:
                 self._send_json(200, {"status": "received"})

@@ -6,6 +6,8 @@
 :8080 {
     # Web portal (FastHTML/uvicorn; the app is mounted at /app/ itself, so no prefix strip)
     handle /app/* {
+        # No other website may show the portal in a frame (clickjacking).
+        header Content-Security-Policy "frame-ancestors 'self'"
         reverse_proxy localhost:8081
     }
 

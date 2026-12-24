@@ -117,6 +117,7 @@ def cmd_add(args: list) -> int:
     cron_pat = None
     priority = 1
 
+    member = None
     i = 0
     while i < len(args):
         if args[i] == "--text" and i + 1 < len(args):
@@ -136,6 +137,9 @@ def cmd_add(args: list) -> int:
             i += 2
         elif args[i] == "--priority" and i + 1 < len(args):
             priority = max(1, min(5, int(args[i + 1])))
+            i += 2
+        elif args[i] == "--member" and i + 1 < len(args):
+            member = args[i + 1].lstrip("@")
             i += 2
         else:
             print(f"Unknown argument: {args[i]}", file=sys.stderr)
@@ -179,6 +183,8 @@ def cmd_add(args: list) -> int:
         "last_run": None,
         "priority": priority,
     }
+    if member is not None:
+        task["created_by"] = {"role": "member", "handle": member}
 
     if at_time:
         task["schedule_type"] = "once"
@@ -329,12 +335,16 @@ def add_reminder(
     every: int | None = None,
     cron: str | None = None,
     priority: int = 1,
+    created_by: dict | None = None,
 ) -> str | None:
     """Add a reminder programmatically. Returns the reminder ID on success, None on error.
 
     Exactly one of *at* (ISO datetime string), *in_* (relative duration like '30m',
     '2h', '1d'), *every* (minutes), or *cron* (pattern) must be provided. *in_* is
     a one-shot reminder resolved to an absolute datetime relative to now.
+
+    *created_by* (``{"role": "member", "handle": "bob"}``) must be given when the
+    text comes from a chat user: without it the reminder speaks for the owner.
     """
     try:
         if in_ is not None:
@@ -358,6 +368,8 @@ def add_reminder(
             "last_run": None,
             "priority": max(1, min(5, priority)),
         }
+        if created_by is not None:
+            task["created_by"] = created_by
         if at is not None:
             task["schedule_type"] = "once"
             task["run_at"] = parse_datetime(at)

@@ -507,3 +507,28 @@ def test_unreadable_keepass_refuses_events(monkeypatch, secret_db):
     keepass.DB_PATH.write_text("junk")
     h, items, _ = _post(monkeypatch, wr, path="/a", body=b"hi")
     assert h._sent["code"] == 503 and items == []
+
+
+def test_flood_does_not_fill_the_inbox(monkeypatch, patch_webhook_receiver_paths):
+    """Every waiting event goes into the agent's prompt, so their total is capped."""
+    wr = patch_webhook_receiver_paths
+    _swap_handlers(monkeypatch, wr, [])
+    monkeypatch.setattr(wr, "MAX_PENDING_CHARS", 10_000)
+    inbox = [{"type": "message", "content": "x" * 50_000, "from": {"source": "portal"}}]
+    monkeypatch.setattr(wr, "read_json_file", lambda *a, **k: inbox)
+    monkeypatch.setattr(
+        wr, "write_to_inbox", lambda items, **k: inbox.extend(items) or True
+    )
+
+    def post():
+        h = _make_handler(
+            wr, method="POST", path="/x", body=b"a" * 3000, headers={"X-A": "1"}
+        )
+        h._handle_write_request()
+        return h._sent["code"]
+
+    codes = [post() for _ in range(8)]
+    assert codes[:3] == [200] * 3
+    assert codes[-3:] == [429] * 3
+    del inbox[1:]  # the agent finished a cycle
+    assert post() == 200

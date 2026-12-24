@@ -492,15 +492,7 @@ def check_and_inject():
                         "content": f"[Scheduled: {task_id}] {content_text}",
                         "timestamp": now.isoformat(),
                         "received_at": now.isoformat(),
-                        # source="scheduler" (origin); transport="polling_script"
-                        # — the scheduler polls its task list and fires due tasks
-                        # into the inbox. Inlined to avoid a cross-root import in
-                        # this standalone daemon. Scheduled tasks act for the owner.
-                        "from": {
-                            "source": "scheduler",
-                            "transport": "polling_script",
-                            "role": "owner",
-                        },
+                        "from": _task_from(task),
                         "task_id": task_id,
                     }
                     priority = task.get("priority")
@@ -765,6 +757,23 @@ def toggle_task(task_id, enabled):
     print(f"~ Task '{task_id}' is now {state}")
 
 
+def _task_from(task: dict) -> dict:
+    """The ``from`` of a fired task: it acts for whoever created it.
+
+    ``created_by`` is set when a chat member made the reminder; without it the
+    task is the owner's. source="scheduler" is the origin;
+    transport="polling_script" because the scheduler polls its task list.
+    """
+    out = {"source": "scheduler", "transport": "polling_script", "role": "owner"}
+    if "created_by" in task:
+        creator = task["created_by"] if isinstance(task["created_by"], dict) else {}
+        if creator.get("role") != "owner":
+            out["role"] = "member"
+        if creator.get("handle"):
+            out["handle"] = str(creator["handle"])
+    return out
+
+
 def run_now_task(task_id):
     """Immediately inject a scheduled task into inbox, bypassing its schedule.
 
@@ -808,15 +817,7 @@ def run_now_task(task_id):
                 "content": f"[Scheduled: {task_id}] {content_text}",
                 "timestamp": now.isoformat(),
                 "received_at": now.isoformat(),
-                # source="scheduler" (origin); transport="polling_script" — the
-                # scheduler polls its task list and fires due tasks into the
-                # inbox. Inlined to avoid a cross-root import in this standalone
-                # daemon. Scheduled tasks act for the owner.
-                "from": {
-                    "source": "scheduler",
-                    "transport": "polling_script",
-                    "role": "owner",
-                },
+                "from": _task_from(task),
                 "task_id": task_id,
             }
             priority = task.get("priority")

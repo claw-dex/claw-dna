@@ -222,3 +222,14 @@ def test_add_reminder_api_no_text(patched):
 def test_add_reminder_api_no_schedule(patched):
     scheduler.TASKS_PATH.write_text(json.dumps([]))
     assert reminder.add_reminder("text") is None
+
+
+def test_member_reminder_is_stored_as_the_member(patched):
+    scheduler.TASKS_PATH.write_text("[]")
+    assert reminder.cmd_add(["--text", "a", "--in", "1h", "--member", "bob"]) == 0
+    assert reminder.add_reminder("b", in_="1h", created_by={"role": "member"})
+    assert reminder.add_reminder("c", in_="1h")
+    a, b, c = json.loads(scheduler.TASKS_PATH.read_text())
+    assert a["created_by"] == {"role": "member", "handle": "bob"}
+    assert b["created_by"] == {"role": "member"}
+    assert "created_by" not in c

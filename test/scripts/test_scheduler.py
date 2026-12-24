@@ -282,3 +282,35 @@ def test_next_interval_fire_no_last_run():
 def test_next_once_fire_already_ran():
     now = datetime.now(timezone.utc)
     assert scheduler._next_once_fire({"last_run": "x", "run_at": "x"}, now) is None
+
+
+@pytest.mark.parametrize(
+    "created_by, expected",
+    [
+        (None, {"role": "owner"}),
+        ({"role": "owner", "handle": "vin"}, {"role": "owner", "handle": "vin"}),
+        ({"role": "member", "handle": "bob"}, {"role": "member", "handle": "bob"}),
+        ({"handle": "bob"}, {"role": "member", "handle": "bob"}),
+        ("bob", {"role": "member"}),
+    ],
+)
+@pytest.mark.parametrize("run_now", [False, True])
+def test_task_keeps_the_role_of_its_creator(patched, run_now, created_by, expected):
+    task = {
+        "id": "t1",
+        "schedule_type": "interval",
+        "interval_minutes": 30,
+        "content": "do thing",
+        "enabled": True,
+        "type": "message",
+    }
+    if created_by is not None:
+        task["created_by"] = created_by
+    scheduler.TASKS_PATH.write_text(json.dumps([task]))
+    if run_now:
+        scheduler.run_now_task("t1")
+    else:
+        scheduler.check_and_inject()
+    (item,) = json.loads(scheduler.INBOX_PATH.read_text())
+    base = {"source": "scheduler", "transport": "polling_script"}
+    assert item["from"] == base | expected
