@@ -35,7 +35,7 @@ If unsure which side you are on, check whether `/agent/backup/agent_full_backup_
 
 | Directory | Notes |
 |-----------|-------|
-| `/agent/memory/` | All JSON memory files; excludes `long_term_memory.lancedb/` (auto-rebuilt by `cycle_close.py` on the next cycle close, in a detached background process, from the restored JSON files) |
+| `/agent/memory/` | All JSON memory files and the long-term memory store `long_term_memory.lancedb/` |
 | `/agent/messages/` | inbox/outbox queues and history |
 | `/agent/web/` | Static files |
 | `/agent/workspace/` | Working files and cached data |
@@ -49,7 +49,7 @@ If unsure which side you are on, check whether `/agent/backup/agent_full_backup_
 | `/home/agent/` (selective) | `.keepass/`, `.ssh/`, `.config/`, `.claude/` (excluding the `-agent` workspace), and root dotfiles |
 | `git.zip` (optional) | Git history bundle of `/agent/.git` — used in Phase 4a to apply only the delta for files that already exist in the target repo. Absent if `git bundle` failed. |
 | `git_head.txt` (optional) | Plain-text file containing `git rev-parse HEAD` from the source agent at backup time. Used in Phase 4b to determine ancestry (target ahead / backup ahead / diverged) when `git.zip` is absent, preventing git-tracked files from being silently regressed to an older backup version. |
-| `caddy_config.json` (optional) | Live Caddy admin-API config snapshot from `localhost:2019/config/`. Used in Phase 4.5 to restore agent-driven Caddy routes (the static `Caddyfile` is read-only). Absent if the admin API was unreachable when the backup ran. |
+| `caddy_config.json` (optional) | Live Caddy admin-API config snapshot from `localhost:2019/config/`. Used in Phase 4.5 to restore agent-driven Caddy routes (the static `Caddyfile` is read-only). Absent if the admin API was unreachable, or the portal was locked, when the backup ran. |
 
 ### What gets cleaned before zipping
 
@@ -158,7 +158,7 @@ The script runs these phases (mirrors the previous doc):
 | 3b | **Prefer-current** copy of `test/`: existing test files are silently kept (so Phase 4a never patches them either); only new test files from the backup are seeded. Protects core test cases from being regressed by an older backup. | — |
 | 4a | Git-bundle delta apply for *tracked, modified* files only — **per-file, no commits**. For each file in Phase 3's skipped list that (a) differs from target and (b) is tracked in `/agent`'s git repo, the script generates a single-file patch from the bundle and tries `git apply --3way`. Files that apply cleanly are left as **uncommitted working-tree changes**. Files that fail or leave conflict markers are reverted to HEAD (`git checkout -- <file>`) and listed in `/tmp/<restore_name>_needs_merge.txt`. Untracked-but-divergent files go to `/tmp/<restore_name>_untracked.txt`. The script never aborts on conflict — it skips and moves on. | When the run finishes, **resolve files in `_needs_merge.txt` manually** (use the bundle, the backup tree, or `git diff` against the listed paths). For files in `_untracked.txt`, use the **Phase 4b** ancestry check below. If `git.zip` is missing or no merge-base exists, the whole 4a path is skipped and **Phase 4b** runs automatically. |
 | 4b | **Automated ancestry check** (runs only when Phase 4a was skipped). Reads `git_head.txt` from the backup and uses `git merge-base` to classify each divergent skipped file: `target_ahead` (backup is older → keep target's version), `backup_ahead` (backup is newer → apply backup's version), `diverged`/`unknown` (flag to `/tmp/<restore_name>_review_4b.txt` for manual resolution). Prevents git-tracked files from being silently regressed to an older backup version. | Resolve any files in `_review_4b.txt` manually — see Step 3 below. |
-| 4.5 | POSTs `caddy_config.json` to `localhost:2019/load` to restore live Caddy routes (no-op if the file is absent) | If the POST fails: investigate Caddy with `ps`, container logs; re-run the snippet by hand. |
+| 4.5 | POSTs `caddy_config.json` to `localhost:2019/load` to restore live Caddy routes (if the file is absent or holds the locked-portal config, loads the standard `Caddyfile` with the restored portal login instead) | If the POST fails: investigate Caddy with `ps`, container logs; re-run the snippet by hand. |
 | 5 | Removes `/tmp/<restore_name>/`, moves backup zip into `/agent/backup/` if uploaded elsewhere, runs `uv run python scripts/self_test.py`, gateway probe, then `service_manager.py auto-start` + `health`. (The venv was already synced in Phase 2b.) | If `self_test.py` fails: read the output, fix the issue, then re-run the script with `--skip-self-test` once you've verified by hand. |
 
 Script flags:
@@ -260,11 +260,13 @@ For each failure:
 
 When the suite is green and the agent is healthy (`service_manager.py health` clean, `self_test.py` passing), the migration is complete.
 
-### Semantic memory index — auto-rebuilt by `cycle_close.py`
+### Long-term memory store
 
-The backup intentionally omits `long_term_memory.lancedb/`. Do **not** run `memory_ingest.py --build` by hand — `cycle_close.py` detects the missing store on the next cycle close and rebuilds it from the restored JSON files (`journal.json`, `journal_archive.json`, `messages/inbox_history.json`) in a detached background subprocess (see `scripts/cycle_close.py:_flush_ltm_buffer` and `_dispatch_ltm_flush_bg`). The cycle that triggers the rebuild does not need to wait for it; durability follows ~5–10s later, and progress is logged to `/agent/memory/.ltm_flush.log`.
+The backup includes `long_term_memory.lancedb/`, and the restore replaces the target's store with it. Notes saved with `memory_ingest.py --append-text` or `--append-file` exist only there.
 
-The rebuild embeds every record locally with fastembed, which needs the `BAAI/bge-small-en-v1.5` weights in the fastembed cache. On a fresh container run `bash seed/install_memory_deps.sh` first so the ~130 MB download happens once, outside a cycle.
+Backups made by older versions do not contain the store, so their hand-added notes cannot be recovered. For those, do **not** run `memory_ingest.py --build` by hand — `cycle_close.py` detects the missing store on the next cycle close and rebuilds it from the restored JSON files (`journal.json`, `journal_archive.json`, `messages/inbox_history.json`) in a detached background subprocess (see `scripts/cycle_close.py:_flush_ltm_buffer` and `_dispatch_ltm_flush_bg`). The cycle that triggers the rebuild does not need to wait for it; durability follows ~5–10s later, and progress is logged to `/agent/memory/.ltm_flush.log`.
+
+A rebuild embeds every record locally with fastembed, which needs the `BAAI/bge-small-en-v1.5` weights in the fastembed cache. On a fresh container run `bash seed/install_memory_deps.sh` first so the ~130 MB download happens once, outside a cycle.
 
 ```bash
 uv run python scripts/memory_ingest.py --build

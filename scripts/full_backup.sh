@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Full agent backup — creates a single timestamped zip of all critical directories.
-# long_term_memory.lancedb is excluded (rebuild via: uv run python scripts/memory_ingest.py --build)
+# Includes long_term_memory.lancedb, the long-term memory store.
 set -euo pipefail
 
 TIMESTAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -15,15 +15,19 @@ echo "[1/4] Cleaning temp/rebuild/backup files from /agent/memory/ ..."
 
 find /agent/memory -maxdepth 1 -name "*.backup" -delete -print 2>/dev/null || true
 find /agent/memory -maxdepth 1 -name "*.tmp" -delete -print 2>/dev/null || true
-rm -rf /agent/memory/long_term_memory.lancedb.rebuild /agent/memory/long_term_memory.lancedb.backup 2>/dev/null || true
 
-# Exclude long_term_memory.lancedb — rebuilt via the memory-ingest skill.
-# It is a directory, not a file, so remove it recursively.
-if [ -d /agent/memory/long_term_memory.lancedb ]; then
-  echo "  Removing long_term_memory.lancedb/ (rebuild via memory_ingest)"
-  rm -rf /agent/memory/long_term_memory.lancedb
-else
-  echo "  long_term_memory.lancedb already absent, skipping."
+# cycle_close.py may still be saving to long-term memory in the background.
+# Let it finish, so the store is copied in one consistent state.
+for _ in $(seq 60); do
+  pgrep -f -- '--__flush-ltm' >/dev/null 2>&1 || break
+  sleep 2
+done
+
+# The store itself is backed up: notes added by hand exist nowhere else.
+# Leftovers of a rebuild go, unless .backup is the only copy that remains.
+LTM_STORE=/agent/memory/long_term_memory.lancedb
+if [ -d "$LTM_STORE" ]; then
+  rm -rf "$LTM_STORE.rebuild" "$LTM_STORE.backup"
 fi
 
 # ── Phase 2: Individual zip archives ─────────────────────────────────────────
@@ -103,7 +107,14 @@ fi
 # state here. Loose JSON (not zipped) so restore can `curl --data-binary @`.
 echo "  → caddy_config.json  (live Caddy admin-API config dump)"
 if curl -fsS http://localhost:2019/config/ -o "$STAGING/caddy_config.json"; then
-  echo "  Caddy config captured ($(wc -c <"$STAGING/caddy_config.json") bytes)"
+  # bootstrap.sh serves a "Portal locked" page when it cannot read the login.
+  # That is a temporary state, not a config to restore.
+  if grep -q 'Portal locked:' "$STAGING/caddy_config.json"; then
+    echo "  Portal is locked right now — skipping caddy_config.json"
+    rm -f "$STAGING/caddy_config.json"
+  else
+    echo "  Caddy config captured ($(wc -c <"$STAGING/caddy_config.json") bytes)"
+  fi
 else
   echo "  WARNING: Caddy admin API not reachable at :2019 — skipping caddy_config.json"
   rm -f "$STAGING/caddy_config.json"
@@ -204,6 +215,3 @@ echo ""
 echo "[4/4] Backup complete."
 echo "  Archive : $FINAL_ZIP"
 echo "  Size    : $SIZE"
-echo ""
-echo "  To rebuild long_term_memory.lancedb after restore:"
-echo "    cd /agent && uv run python scripts/memory_ingest.py --build"

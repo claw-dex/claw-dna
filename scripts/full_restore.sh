@@ -194,6 +194,11 @@ if [ $TAIL_ONLY -eq 0 ]; then
       echo "  WARNING: cp $src → $dst reported errors — continuing."
     fi
   }
+  # Replace the long-term memory store as a whole: mixing the files of two
+  # stores breaks it. Backups made before it was included leave it alone.
+  if [ -d "$RESTORE_DIR/agent/memory/long_term_memory.lancedb" ]; then
+    rm -rf /agent/memory/long_term_memory.lancedb
+  fi
   copy_tree "$RESTORE_DIR/agent/memory/."    /agent/memory/
   copy_tree "$RESTORE_DIR/agent/messages/."  /agent/messages/
   copy_tree "$RESTORE_DIR/agent/workspace/." /agent/workspace/
@@ -595,7 +600,18 @@ fi
 echo ""
 echo "[4.5/6] Restoring Caddy live config ..."
 CADDY_JSON="$RESTORE_DIR/caddy_config.json"
-if [ -f "$CADDY_JSON" ]; then
+if [ ! -f "$CADDY_JSON" ] || grep -q 'Portal locked:' "$CADDY_JSON"; then
+  # Nothing usable in the backup (the portal may have been locked when it was
+  # made). Use the standard config with the restored portal login.
+  if CADDY_BUILT=$(cd /agent && uv run python scripts/portal_config.py auth \
+       --build-config /agent/Caddyfile) && [ -n "$CADDY_BUILT" ] \
+     && curl -fsS -X POST http://localhost:2019/load \
+       -H 'Content-Type: application/json' --data-binary @- <<< "$CADDY_BUILT"; then
+    echo "  No usable caddy_config.json in backup — loaded the standard config with the saved portal login."
+  else
+    echo "  WARNING: could not load the portal login. The portal may be open without a login — restart the container."
+  fi
+else
   if curl -fsS -X POST http://localhost:2019/load \
        -H 'Content-Type: application/json' \
        --data-binary "@$CADDY_JSON"; then
@@ -603,8 +619,6 @@ if [ -f "$CADDY_JSON" ]; then
   else
     echo "  WARNING: failed to POST caddy_config.json to :2019/load — restore manually."
   fi
-else
-  echo "  No caddy_config.json in backup — Caddy keeps its current (bootstrap) config."
 fi
 
 # ── Phase 5: Self-test, services, cleanup ─────────────────────────────────────
