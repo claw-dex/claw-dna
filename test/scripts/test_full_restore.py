@@ -55,3 +55,17 @@ def test_no_config_is_loaded_without_the_login(tmp_path, broken):
     assert "LOAD" not in out and "NOT restored" in out
     # Kept for the --tail-only run after the problem is fixed.
     assert (tmp_path / "old.kdbx").exists() == ("keep_ok" in broken)
+
+
+@pytest.mark.parametrize(
+    "status,ok", [("200", True), ("401", True), ("503", False), ("000", False)]
+)
+def test_gateway_probe_accepts_the_login_page(status, ok):
+    text = RESTORE.read_text()
+    start = text.index("  GATEWAY_STATUS=")
+    probe = text[start : text.index("  esac\n", start) + len("  esac\n")]
+    fail = "return 7" if status == "000" else "true"
+    script = f"set -euo pipefail\ncurl() {{ echo {status}; {fail}; }}\n{probe}"
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0
+    assert ("Gateway OK" in result.stdout) == ok

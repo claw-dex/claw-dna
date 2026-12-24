@@ -648,11 +648,12 @@ if [ $SKIP_SELF_TEST -eq 0 ]; then
   if [ $SELF_TEST_RC -ne 0 ]; then
     echo "  WARNING: self_test.py exited $SELF_TEST_RC"
   fi
-  if curl -fsS http://localhost:8080/app/ -o /dev/null; then
-    echo "  Gateway OK (http://localhost:8080/app/)"
-  else
-    echo "  WARNING: gateway probe failed at http://localhost:8080/app/"
-  fi
+  GATEWAY_STATUS=$(curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/app/) || true
+  case "$GATEWAY_STATUS" in
+    200) echo "  Gateway OK (http://localhost:8080/app/)" ;;
+    401) echo "  Gateway OK (http://localhost:8080/app/ asks for the portal login)" ;;
+    *) echo "  WARNING: gateway probe failed at http://localhost:8080/app/ (HTTP $GATEWAY_STATUS)" ;;
+  esac
 else
   echo "  --skip-self-test set; skipping self_test.py + gateway probe."
 fi

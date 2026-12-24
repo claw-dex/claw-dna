@@ -422,3 +422,9 @@ def test_keep_login_from_unreadable_file_fails(caddy, tmp_path):
     with pytest.raises(SystemExit) as exc:
         pc._keep_login_from(str(bad))
     assert exc.value.code == 1
+
+
+def test_login_is_cached_by_caddy():
+    # Without the cache, bcrypt adds about a second to every single request.
+    [handler] = pc._build_auth_route("u", _HASH)["handle"]
+    assert "hash_cache" in handler["providers"]["http_basic"]

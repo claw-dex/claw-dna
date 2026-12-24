@@ -79,7 +79,7 @@ Manage basic HTTP authentication via Caddy Admin API. Credentials are stored in 
 
 The first-run setup in the portal makes the user create this login before anything else; until then the other portal pages are blocked and `heartbeat.sh` does not start the first cycle. Containers that finished their setup without a login keep working without one.
 
-When enabled, the portal requires username/password authentication via HTTP Basic Auth. `/webhook/*` and `/external-agent/*` are excluded: webhooks are public (an optional `WEBHOOK_SECRET` in KeePass limits who can post), and the external agent API checks a per-agent secret itself. `bootstrap.sh` starts Caddy with the saved login already loaded, so the portal is never open without it. If KeePass or the saved login cannot be read, the portal is locked (503) until it can; `/webhook/*` and `/external-agent/*` keep working.
+When enabled, the portal requires username/password authentication via HTTP Basic Auth. `/webhook/*` and `/external-agent/*` are excluded: webhooks are public (an optional `WEBHOOK_SECRET` in KeePass limits who can post), and the external agent API checks a per-agent secret itself. `bootstrap.sh` starts Caddy with the saved login already loaded, so the portal is never open without it. If KeePass or the saved login cannot be read, the portal is locked (503) until it can; `/external-agent/*` and webhook handlers with their own path keep working; other webhooks get 503 while KeePass cannot be read, because a `WEBHOOK_SECRET` may be set.
 
 **Flags:**
 

@@ -1,6 +1,7 @@
 # Used by bootstrap.sh when portal auth may be enabled but could not be loaded
 # from KeePass. Nothing that needs the portal login is served; the two routes
-# that never use it keep working.
+# that never use it stay reachable (the webhook receiver refuses events itself
+# while it cannot read KeePass).
 {
     admin localhost:2019
     auto_https off

@@ -310,6 +310,8 @@ def _build_auth_route(username: str, password_hash: str) -> dict:
                             }
                         ],
                         "hash": {"algorithm": "bcrypt"},
+                        # Without it every request re-checks the slow hash.
+                        "hash_cache": {},
                     }
                 },
             }
