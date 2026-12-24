@@ -29,8 +29,9 @@ Also inspect:
 ## 2. Public webhook probe
 
 The webhook endpoints MUST be public and unauthenticated so external services
-(e.g. GitHub, CI) can deliver events. Verify this from the
-outside:
+(e.g. GitHub, CI) can deliver events. If the owner set the optional
+`WEBHOOK_SECRET`, only POST/PUT/PATCH/DELETE without it get `401`; the GET probe
+below still returns `200`. Verify this from the outside:
 
 1. Read the configured public hostname:
    ```

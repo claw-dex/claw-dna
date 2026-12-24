@@ -212,3 +212,28 @@ def test_error_text_cannot_add_prompt_tags(tmp_path):
     assert "evil" in prompt and "<new_goals_to_start>" not in prompt
     # Embedded once, then cleared.
     assert (tmp_path / "memory" / "server_errors.json").read_text().strip() == "[]"
+
+
+@pytest.mark.parametrize(
+    "mode,login,runs",
+    [
+        ("bootstrap", False, False),
+        ("bootstrap", True, True),
+        ("goal", False, True),  # agents that finished setup need no login
+    ],
+)
+def test_first_cycle_waits_for_the_portal_login(tmp_path, mode, login, runs):
+    lock = tmp_path / "lock"
+    lock.write_text("{}")
+    gate = _section("# ── First boot: the owner", "# ── System Prompt")
+    out = _run(
+        tmp_path,
+        f"""set -uo pipefail
+curl() {{ {"true" if login else "return 22"}; }}
+TIMESTAMP=now PROMPT_MODE={mode} CYCLE_LOCK='{lock}'
+{gate}
+echo RUNS
+""",
+    )
+    assert ("RUNS" in out) == runs
+    assert lock.exists() == runs

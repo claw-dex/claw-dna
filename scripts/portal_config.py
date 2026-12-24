@@ -21,6 +21,7 @@ Usage:
     uv run python scripts/portal_config.py auth --disable
     uv run python scripts/portal_config.py auth --reapply
     uv run python scripts/portal_config.py auth --build-config /agent/Caddyfile
+    uv run python scripts/portal_config.py auth --keep-login-from old.kdbx
     uv run python scripts/portal_config.py auth --show
     uv run python scripts/portal_config.py auth --rollback
 
@@ -32,6 +33,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 import zoneinfo
@@ -48,6 +50,7 @@ CADDY_ADMIN = "http://localhost:2019"
 KEEPASS_DB = Path("/home/agent/.keepass/credentials.kdbx")
 KEEPASS_PORTAL_BASIC_AUTH = "PORTAL_BASIC_AUTH"
 KEEPASS_GROUP = "System"
+_LOGIN_LOCK = threading.Lock()
 _BCRYPT_RE = re.compile(r"\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}")
 
 
@@ -353,8 +356,16 @@ def _bcrypt_hash(password: str) -> str | None:
     return None
 
 
-def _open_keepass():
+def _open_keepass(create: bool = False):
     """Open the KeePass database. Returns (kp, None) or (None, error_msg)."""
+    if create and not KEEPASS_DB.exists():
+        try:
+            from pykeepass import create_database
+
+            KEEPASS_DB.parent.mkdir(parents=True, exist_ok=True)
+            create_database(str(KEEPASS_DB), password="").save()
+        except Exception as exc:
+            return None, f"Failed to create KeePass database: {exc}"
     if not KEEPASS_DB.exists():
         return (
             None,
@@ -379,7 +390,7 @@ def _find_or_create_group(kp, group_name: str):
 
 def _save_to_keepass(username: str, password: str, password_hash: str) -> bool:
     """Store portal credentials in KeePass. Returns True on success."""
-    kp, err = _open_keepass()
+    kp, err = _open_keepass(create=True)
     if err:
         print(f"ERROR: {err}")
         return False
@@ -443,6 +454,31 @@ def _delete_from_keepass() -> None:
         pass  # best-effort cleanup
 
 
+def create_login(username: str, password: str) -> str | None:
+    """Save a portal login and turn it on. Returns an error message, or None.
+
+    Saved first: a login that is active but not saved would be gone after the
+    next restart, leaving the portal open. Also used by the first-run setup.
+    """
+    with _LOGIN_LOCK:
+        if _auth_exists():
+            return "The portal login is already enabled."
+        server_name = _get_server_name()
+        if not server_name:
+            return "Could not find server listening on :8080 via Admin API."
+        password_hash = _bcrypt_hash(password)
+        if not password_hash:
+            return "Could not generate bcrypt hash. Is 'caddy' in PATH?"
+        if not _save_to_keepass(username, password, password_hash):
+            return "Could not save the login to KeePass."
+        if not _prepend_auth_route(
+            server_name, _build_auth_route(username, password_hash)
+        ):
+            _delete_from_keepass()
+            return "Could not add the login to Caddy."
+        return None
+
+
 def _enable_auth(credential: str):
     """Enable auth with provided credentials (username:password)."""
     if ":" not in credential:
@@ -458,22 +494,10 @@ def _enable_auth(credential: str):
         print("Auth already enabled. Use --disable first to reset credentials.")
         sys.exit(0)
 
-    server_name = _get_server_name()
-    if not server_name:
-        print("ERROR: Could not find server listening on :8080 via Admin API.")
+    error = create_login(username, password)
+    if error:
+        print(f"ERROR: {error}")
         sys.exit(1)
-
-    password_hash = _bcrypt_hash(password)
-    if not password_hash:
-        print("ERROR: Could not generate bcrypt hash. Is 'caddy' in PATH?")
-        sys.exit(1)
-
-    route = _build_auth_route(username, password_hash)
-    if not _prepend_auth_route(server_name, route):
-        sys.exit(1)
-
-    if not _save_to_keepass(username, password, password_hash):
-        print("WARNING: Auth enabled but credentials could not be saved to KeePass.")
 
     print("Auth enabled!")
     print(f"  Username: {username}")
@@ -565,17 +589,22 @@ def _build_config(caddyfile: str) -> str:
 
     bootstrap.sh starts Caddy from this, so auth is active before the port
     opens. The route has the same shape and @id as the one --enable adds.
+    *caddyfile* may also be a .json config (full_restore.sh); the saved login
+    then replaces the one in it.
     """
     route = _saved_auth_route()
-    result = subprocess.run(
-        ["caddy", "adapt", "--config", caddyfile, "--adapter", "caddyfile"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if result.returncode != 0:
-        raise _AuthConfigError(f"caddy adapt failed: {result.stderr.strip()}")
-    config = json.loads(result.stdout)
+    if caddyfile.endswith(".json"):
+        config = json.loads(Path(caddyfile).read_text())
+    else:
+        result = subprocess.run(
+            ["caddy", "adapt", "--config", caddyfile, "--adapter", "caddyfile"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            raise _AuthConfigError(f"caddy adapt failed: {result.stderr.strip()}")
+        config = json.loads(result.stdout)
     if route is not None:
         gateways = [
             s
@@ -584,7 +613,10 @@ def _build_config(caddyfile: str) -> str:
         ]
         if len(gateways) != 1:
             raise _AuthConfigError("expected exactly one server on :8080")
-        gateways[0].setdefault("routes", []).insert(0, route)
+        routes = gateways[0].get("routes") or []
+        gateways[0]["routes"] = [route] + [
+            r for r in routes if r.get("@id") != "portal_auth"
+        ]
     return json.dumps(config)
 
 
@@ -596,6 +628,30 @@ def _print_config(caddyfile: str) -> None:
         print(f"ERROR: could not build the Caddy config: {e}", file=sys.stderr)
         sys.exit(1)
     print(config)
+
+
+def _keep_login_from(old_db: str) -> None:
+    """Copy the portal login from another KeePass file into the current one.
+
+    A restored backup replaces the KeePass file. The login chosen for this
+    container must survive that. Does nothing if *old_db* has no login.
+    """
+    try:
+        from pykeepass import PyKeePass
+
+        entry = PyKeePass(old_db, password="").find_entries(
+            title=KEEPASS_PORTAL_BASIC_AUTH, first=True
+        )
+    except Exception as exc:
+        print(f"ERROR: could not read {old_db}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not entry:
+        print("No portal login to keep.")
+        return
+    password_hash = (entry.notes or "").removeprefix("password_hash=")
+    if not _save_to_keepass(entry.username, entry.password, password_hash):
+        sys.exit(1)
+    print("Kept the portal login of this container.")
 
 
 def _show_creds():
@@ -635,13 +691,15 @@ def cmd_auth(args):
         _reapply_auth()
     elif args.build_config:
         _print_config(args.build_config)
+    elif args.keep_login_from:
+        _keep_login_from(args.keep_login_from)
     elif args.show:
         _show_creds()
     elif args.rollback:
         _rollback_auth()
     else:
         print(
-            "Usage: portal_config.py auth --enable user:pass | --disable | --reapply | --build-config FILE | --show | --rollback"
+            "Usage: portal_config.py auth --enable user:pass | --disable | --reapply | --build-config FILE | --keep-login-from KDBX | --show | --rollback"
         )
         sys.exit(1)
 
@@ -698,6 +756,11 @@ def main():
         "--build-config",
         metavar="CADDYFILE",
         help="Print Caddy JSON for CADDYFILE with saved auth included",
+    )
+    auth_group.add_argument(
+        "--keep-login-from",
+        metavar="KDBX",
+        help="Copy the login from another KeePass file (used by full_restore.sh)",
     )
     auth_group.add_argument(
         "--show", action="store_true", help="Show current credentials"

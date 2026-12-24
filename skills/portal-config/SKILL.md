@@ -77,7 +77,9 @@ uv run python scripts/portal_config.py timezone --clear
 
 Manage basic HTTP authentication via Caddy Admin API. Credentials are stored in KeePass for persistence across Caddy restarts.
 
-When enabled, the portal requires username/password authentication via HTTP Basic Auth. `/webhook/*` and `/external-agent/*` are excluded: webhooks are public, and the external agent API checks a per-agent secret itself. `bootstrap.sh` starts Caddy with the saved login already loaded, so the portal is never open without it. If KeePass or the saved login cannot be read, the portal is locked (503) until it can; `/webhook/*` and `/external-agent/*` keep working.
+The first-run setup in the portal makes the user create this login before anything else; until then the other portal pages are blocked and `heartbeat.sh` does not start the first cycle. Containers that finished their setup without a login keep working without one.
+
+When enabled, the portal requires username/password authentication via HTTP Basic Auth. `/webhook/*` and `/external-agent/*` are excluded: webhooks are public (an optional `WEBHOOK_SECRET` in KeePass limits who can post), and the external agent API checks a per-agent secret itself. `bootstrap.sh` starts Caddy with the saved login already loaded, so the portal is never open without it. If KeePass or the saved login cannot be read, the portal is locked (503) until it can; `/webhook/*` and `/external-agent/*` keep working.
 
 **Flags:**
 
@@ -86,7 +88,8 @@ When enabled, the portal requires username/password authentication via HTTP Basi
 | `--enable USER:PASS` | Enable auth with credentials |
 | `--disable` | Remove auth and delete credentials from KeePass |
 | `--reapply` | Re-apply auth from KeePass to a running Caddy |
-| `--build-config CADDYFILE` | Print Caddy JSON with the saved login included (used by bootstrap.sh) |
+| `--build-config CADDYFILE` | Print Caddy JSON with the saved login included (used by bootstrap.sh). Also accepts a `.json` Caddy config |
+| `--keep-login-from KDBX` | Copy the login from another KeePass file (used by full_restore.sh) |
 | `--show` | Display current credentials |
 | `--rollback` | Force-remove auth route (escape hatch) |
 
@@ -111,7 +114,7 @@ uv run python scripts/portal_config.py auth --rollback
 
 **How auth works:**
 
-1. **Enable**: Generates bcrypt hash via `caddy hash-password`, adds auth route to Caddy via Admin API, stores credentials in KeePass (`System/PORTAL_BASIC_AUTH`)
+1. **Enable**: Generates bcrypt hash via `caddy hash-password`, stores credentials in KeePass (`System/PORTAL_BASIC_AUTH`), adds auth route to Caddy via Admin API
 2. **Startup**: `bootstrap.sh` runs `--build-config` and starts Caddy from the result. If that fails it starts `Caddyfile.locked` and retries every 10s. To recover from a broken saved login, run `uv run python scripts/keepass.py delete PORTAL_BASIC_AUTH` in the container, then `--enable` again
 3. **Disable**: Removes Caddy route via Admin API, deletes KeePass entry
 4. **Rollback**: Emergency cleanup if auth is stuck (removes route without KeePass validation)

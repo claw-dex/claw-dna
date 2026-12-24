@@ -349,3 +349,76 @@ def test_build_config_failure_prints_nothing_and_exits_1(
         pc.main()
     assert exc.value.code == 1
     assert capsys.readouterr().out == ""
+
+
+def test_build_config_replaces_the_login_of_a_json_config(saved_auth, tmp_path):
+    old = pc._build_auth_route("other", _HASH)
+    server = {"listen": [":8080"], "routes": [old, {"handle": []}]}
+    path = tmp_path / "caddy_config.json"
+    path.write_text(json.dumps({"apps": {"http": {"servers": {"srv0": server}}}}))
+    routes = _routes(pc._build_config(str(path)))
+    assert routes == [pc._build_auth_route("u", _HASH), {"handle": []}]
+
+
+# ─── create_login / --keep-login-from (real KeePass files) ──────────────────
+
+
+@pytest.fixture
+def caddy(monkeypatch, tmp_path):
+    """No KeePass file yet; ``caddy`` collects the routes added to Caddy."""
+    routes = []
+    monkeypatch.setattr(pc, "KEEPASS_DB", tmp_path / "kp" / "credentials.kdbx")
+    monkeypatch.setattr(pc, "_auth_exists", lambda: bool(routes))
+    monkeypatch.setattr(pc, "_get_server_name", lambda: "srv0")
+    monkeypatch.setattr(pc, "_bcrypt_hash", lambda pw: _HASH)
+    monkeypatch.setattr(pc, "_prepend_auth_route", lambda s, r: not routes.append(r))
+    return routes
+
+
+def test_create_login_saves_and_enables(caddy):
+    assert pc.create_login("u", "p") is None
+    assert caddy == [pc._build_auth_route("u", _HASH)]
+    assert pc._load_from_keepass()["password"] == "p"
+    assert "already" in pc.create_login("u2", "p2")
+    assert pc._load_from_keepass()["username"] == "u"
+
+
+def test_login_that_cannot_be_saved_is_not_enabled(caddy, monkeypatch):
+    monkeypatch.setattr(pc, "_save_to_keepass", lambda *a: False)
+    assert "KeePass" in pc.create_login("u", "p")
+    assert caddy == []
+
+
+def test_login_that_cannot_be_enabled_is_not_saved(caddy, monkeypatch):
+    monkeypatch.setattr(pc, "_prepend_auth_route", lambda s, r: False)
+    assert "Caddy" in pc.create_login("u", "p")
+    assert pc._load_from_keepass() is None
+
+
+def test_keep_login_from_wins_over_the_restored_one(caddy, monkeypatch, tmp_path):
+    pc._save_to_keepass("mine", "p", _HASH)
+    old = pc.KEEPASS_DB
+    monkeypatch.setattr(pc, "KEEPASS_DB", tmp_path / "restored.kdbx")
+    pc._save_to_keepass("backup", "x", "y")
+    pc._keep_login_from(str(old))
+    creds = pc._load_from_keepass()
+    assert creds == {"username": "mine", "password": "p", "password_hash": _HASH}
+
+
+def test_keep_login_from_without_a_login_keeps_the_restored_one(
+    caddy, monkeypatch, tmp_path
+):
+    pc._open_keepass(create=True)
+    old = pc.KEEPASS_DB
+    monkeypatch.setattr(pc, "KEEPASS_DB", tmp_path / "restored.kdbx")
+    pc._save_to_keepass("backup", "x", _HASH)
+    pc._keep_login_from(str(old))
+    assert pc._load_from_keepass()["username"] == "backup"
+
+
+def test_keep_login_from_unreadable_file_fails(caddy, tmp_path):
+    bad = tmp_path / "bad.kdbx"
+    bad.write_text("junk")
+    with pytest.raises(SystemExit) as exc:
+        pc._keep_login_from(str(bad))
+    assert exc.value.code == 1

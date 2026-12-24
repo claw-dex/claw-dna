@@ -448,3 +448,62 @@ def test_error_report_has_no_request_text(monkeypatch, patch_webhook_receiver_pa
 
     assert len(errors) == 2
     assert not any("EVIL" in e for e in errors)
+
+
+# ---------------------------------------------------------------------------
+# Optional shared secret
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def secret_db(patch_webhook_receiver_paths):
+    """The receiver and the KeePass module it reads; the file does not exist yet."""
+    import keepass
+
+    keepass.KEEPASS_DIR.mkdir()
+    return patch_webhook_receiver_paths, keepass
+
+
+def test_no_secret_means_anyone_can_post(monkeypatch, secret_db):
+    from pykeepass import create_database
+
+    wr, keepass = secret_db
+    for _ in range(2):  # without a KeePass file, then without the entry
+        h, items, _ = _post(monkeypatch, wr, path="/a", body=b"hi")
+        assert h._sent["code"] == 200 and len(items) == 1
+        create_database(str(keepass.DB_PATH), password="").save()
+
+
+def test_secret_is_required_once_set(monkeypatch, secret_db):
+    import hashlib
+    import hmac
+
+    from pykeepass import create_database
+
+    wr, keepass = secret_db
+    create_database(str(keepass.DB_PATH), password="").save()
+    _post(monkeypatch, wr, path="/a", body=b"hi")
+    assert keepass.store_credential("WEBHOOK_SECRET", "webhook", "s3cret")
+    signature = "sha256=" + hmac.new(b"s3cret", b"hi", hashlib.sha256).hexdigest()
+    for headers, status in (
+        ({}, 401),
+        ({"X-Webhook-Secret": "wrong"}, 401),
+        ({"X-Webhook-Secret": "\xff"}, 401),
+        ({"X-Hub-Signature-256": "sha256=0"}, 401),
+        ({"X-Webhook-Secret": "s3cret"}, 200),
+        ({"X-Gitlab-Token": "s3cret"}, 200),
+        ({"X-Hub-Signature-256": signature}, 200),
+    ):
+        h, items, errors = _post(
+            monkeypatch, wr, path="/a", body=b"hi", headers=headers
+        )
+        assert (h._sent["code"], len(items)) == (status, int(status == 200)), headers
+        assert errors == []
+        assert "s3cret" not in str(items)
+
+
+def test_unreadable_keepass_refuses_events(monkeypatch, secret_db):
+    wr, keepass = secret_db
+    keepass.DB_PATH.write_text("junk")
+    h, items, _ = _post(monkeypatch, wr, path="/a", body=b"hi")
+    assert h._sent["code"] == 503 and items == []

@@ -294,6 +294,15 @@ if [ "$PROMPT_MODE" = "skip" ]; then
     exit 0
 fi
 
+# ── First boot: the owner must create the portal login first ─
+# Otherwise the first cycle would end the setup and leave the portal open.
+if [ "$PROMPT_MODE" = "bootstrap" ] \
+    && ! curl -fs --max-time 5 -o /dev/null http://localhost:2019/id/portal_auth; then
+    echo "[$TIMESTAMP] No portal login yet. Open the portal and finish the setup first. Skipping cycle."
+    rm -f "$CYCLE_LOCK"
+    exit 0
+fi
+
 # ── System Prompt (fixed context — same every cycle) ─────────
 
 build_system_prompt() {

@@ -69,6 +69,8 @@ RESTORE_NAME=$(basename "$BACKUP_ZIP" .zip)
 RESTORE_DIR=/tmp/${RESTORE_NAME}
 SKIPPED_LOG=/tmp/${RESTORE_NAME}_skipped.txt
 BACKUP_REPO=/tmp/${RESTORE_NAME}_git
+KEEPASS_DB=/home/agent/.keepass/credentials.kdbx
+OLD_KEEPASS_DB=$KEEPASS_DB.before-restore
 
 # Files this script must NEVER overwrite — replacing them mid-restore with
 # a stale or incompatible backup version would break the in-flight restore,
@@ -203,6 +205,11 @@ if [ $TAIL_ONLY -eq 0 ]; then
   copy_tree "$RESTORE_DIR/agent/messages/."  /agent/messages/
   copy_tree "$RESTORE_DIR/agent/workspace/." /agent/workspace/
   copy_tree "$RESTORE_DIR/agent/web/."       /agent/web/
+  # The backup brings its own KeePass file. Keep this container's portal login
+  # aside; Phase 4.5 puts it back.
+  if [ -f "$KEEPASS_DB" ] && [ ! -f "$OLD_KEEPASS_DB" ]; then
+    cp -p "$KEEPASS_DB" "$OLD_KEEPASS_DB"
+  fi
   copy_tree "$RESTORE_DIR/home/agent/."      /home/agent/
 
   # Clear stale `.session` files carried over from the source agent. Sessions
@@ -600,25 +607,30 @@ fi
 echo ""
 echo "[4.5/6] Restoring Caddy live config ..."
 CADDY_JSON="$RESTORE_DIR/caddy_config.json"
+CADDY_SOURCE=$CADDY_JSON
 if [ ! -f "$CADDY_JSON" ] || grep -q 'Portal locked:' "$CADDY_JSON"; then
-  # Nothing usable in the backup (the portal may have been locked when it was
-  # made). Use the standard config with the restored portal login.
-  if CADDY_BUILT=$(cd /agent && uv run python scripts/portal_config.py auth \
-       --build-config /agent/Caddyfile) && [ -n "$CADDY_BUILT" ] \
-     && curl -fsS -X POST http://localhost:2019/load \
+  # Nothing usable in the backup (the portal may have been locked when it was made).
+  echo "  No usable caddy_config.json in backup — using the standard config."
+  CADDY_SOURCE=/agent/Caddyfile
+fi
+LOGIN_READY=1
+if [ -f "$OLD_KEEPASS_DB" ]; then
+  if (cd /agent && uv run python scripts/portal_config.py auth --keep-login-from "$OLD_KEEPASS_DB"); then
+    rm -f "$OLD_KEEPASS_DB"
+  else
+    LOGIN_READY=0
+  fi
+fi
+# Never load a config without the saved login: the portal would be open.
+if [ $LOGIN_READY -eq 1 ] \
+   && CADDY_BUILT=$(cd /agent && uv run python scripts/portal_config.py auth \
+       --build-config "$CADDY_SOURCE") && [ -n "$CADDY_BUILT" ] \
+   && curl -fsS -X POST http://localhost:2019/load \
        -H 'Content-Type: application/json' --data-binary @- <<< "$CADDY_BUILT"; then
-    echo "  No usable caddy_config.json in backup — loaded the standard config with the saved portal login."
-  else
-    echo "  WARNING: could not load the portal login. The portal may be open without a login — restart the container."
-  fi
+  echo "  Caddy config loaded with the saved portal login."
 else
-  if curl -fsS -X POST http://localhost:2019/load \
-       -H 'Content-Type: application/json' \
-       --data-binary "@$CADDY_JSON"; then
-    echo "  Caddy live config restored from backup."
-  else
-    echo "  WARNING: failed to POST caddy_config.json to :2019/load — restore manually."
-  fi
+  echo "  WARNING: Caddy config NOT restored; the running one was left as it is."
+  echo "  Do not restart the container before the portal login works: fix the error above, then re-run with --tail-only."
 fi
 
 # ── Phase 5: Self-test, services, cleanup ─────────────────────────────────────

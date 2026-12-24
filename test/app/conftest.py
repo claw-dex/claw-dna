@@ -8,5 +8,5 @@ extending the package path, which would load every script twice.
 import importlib
 import sys
 
-for _name in ("keepass", "repair_memory_files", "service_manager"):
+for _name in ("keepass", "portal_config", "repair_memory_files", "service_manager"):
     sys.modules.setdefault(f"scripts.{_name}", importlib.import_module(_name))

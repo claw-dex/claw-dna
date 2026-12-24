@@ -353,4 +353,11 @@ def patch_webhook_receiver_paths(monkeypatch, agent_root, patch_shared_paths):
         "HEARTBEAT_FILE",
         agent_root / "memory" / "heartbeats" / "webhook_receiver.heartbeat",
     )
+    import keepass
+
+    # No KeePass file, so no WEBHOOK_SECRET.
+    monkeypatch.setattr(keepass, "KEEPASS_DIR", agent_root / "keepass")
+    monkeypatch.setattr(keepass, "DB_PATH", agent_root / "keepass" / "c.kdbx")
+    monkeypatch.setattr(wr, "_keepass", lambda: keepass)
+    wr._read_secret.cache_clear()
     return wr

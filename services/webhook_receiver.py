@@ -17,6 +17,13 @@ Sub-handler registration:
   inbox-writing behavior. Put handlers in
   services/webhook/*_handler.py modules; none are registered by default.
 
+Optional secret:
+  Off by default: anyone can post. To turn it on, store WEBHOOK_SECRET in KeePass
+  (portal → Credentials, or scripts/keepass.py); it applies at once. A sender must
+  then send X-Webhook-Secret or X-Gitlab-Token with that value, or a GitHub-style
+  X-Hub-Signature-256; anything else gets 401. Sub-handlers do their own check, so
+  use one for a service with another scheme (Stripe, Slack, ...).
+
 Setup:
   Start via service manager:
     uv run python scripts/service_manager.py start webhook_receiver 8082 -- uv run python services/webhook_receiver.py
@@ -27,6 +34,8 @@ Management:
   uv run python scripts/service_manager.py list                     # list all services
 """
 
+import hashlib
+import hmac
 import io
 import json
 import signal
@@ -36,6 +45,7 @@ import logging
 import re
 import threading
 from datetime import datetime, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -63,6 +73,7 @@ SENSITIVE_HEADERS = {
     "cookie",
     "x-api-key",
     "x-webhook-secret",
+    "x-gitlab-token",
     "x-hub-signature",
     "x-hub-signature-256",
     "x-auth-token",
@@ -152,6 +163,49 @@ def _write_heartbeat():
 # ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
+
+
+def _keepass():
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.append(root)
+    from scripts import keepass
+
+    return keepass
+
+
+@lru_cache(maxsize=1)
+def _read_secret(db_version: tuple) -> str:
+    """WEBHOOK_SECRET, or "" if not set. Read again when the file changes."""
+    kp, err = _keepass()._open_db()
+    if err:
+        raise RuntimeError("cannot open KeePass")
+    entry = kp.find_entries(title="WEBHOOK_SECRET", first=True)
+    return (entry.password or "") if entry else ""
+
+
+def _webhook_secret() -> str:
+    """The configured secret, or "". Raises if that cannot be decided."""
+    try:
+        stat = _keepass().DB_PATH.stat()
+    except FileNotFoundError:
+        return ""
+    return _read_secret((stat.st_mtime_ns, stat.st_size))
+
+
+def _sender_is_allowed(headers, body: bytes, secret: str) -> bool:
+    key = secret.encode()
+    signature = "sha256=" + hmac.new(key, body, hashlib.sha256).hexdigest()
+    return any(
+        hmac.compare_digest(
+            (headers.get(name) or "").encode("latin-1", "replace"), expected
+        )
+        for name, expected in (
+            ("X-Webhook-Secret", key),
+            ("X-Gitlab-Token", key),
+            ("X-Hub-Signature-256", signature.encode()),
+        )
+    )
 
 
 def _event_source(query: str) -> str | None:
@@ -270,6 +324,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 content_length = 0
             body_raw = self._read_body()
+
+            try:
+                secret = _webhook_secret()
+            except Exception as e:
+                # A secret may be set, so do not accept the event.
+                log.error(f"Cannot check the webhook secret: {e}")
+                self._send_json(503, {"status": "error", "detail": "try again later"})
+                return
+            if secret and not _sender_is_allowed(self.headers, body_raw, secret):
+                log.warning(f"Wrong or missing secret from {self.client_address[0]}")
+                self._send_json(401, {"status": "error", "detail": "wrong secret"})
+                return
 
             # Attempt JSON parse, fall back to text
             body_text = body_raw.decode("utf-8", errors="replace") if body_raw else ""

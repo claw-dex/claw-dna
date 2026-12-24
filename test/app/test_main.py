@@ -123,9 +123,7 @@ class TestCrossSiteWrites:
         ],
     )
     def test_dns_rebinding(self, client, monkeypatch, host, login, expected):
-        import app.main
-
-        monkeypatch.setattr(app.main, "_login_enabled", lambda: login)
+        monkeypatch.setattr(main.portal_config, "login_enabled", lambda: login)
         r = client.post(
             self.PATH,
             data=self.DATA,
@@ -134,9 +132,7 @@ class TestCrossSiteWrites:
         assert r.status_code == expected
 
     def test_https_domain_needs_no_setup(self, client, monkeypatch):
-        import app.main
-
-        monkeypatch.setattr(app.main, "_login_enabled", lambda: False)
+        monkeypatch.setattr(main.portal_config, "login_enabled", lambda: False)
         host = "portal.example.com"
         r = client.post(
             self.PATH,
@@ -146,9 +142,7 @@ class TestCrossSiteWrites:
         assert r.status_code == 200
 
     def test_plain_http_public_url_is_allowed(self, client, sandbox, monkeypatch):
-        import app.main
-
-        monkeypatch.setattr(app.main, "_login_enabled", lambda: False)
+        monkeypatch.setattr(main.portal_config, "login_enabled", lambda: False)
         cfg = sandbox / "memory" / "portal_config.json"
         cfg.write_text('{"public_url": "http://agent.example.org:8080"}')
         host = "agent.example.org:8080"

@@ -34,7 +34,6 @@ import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import urlopen
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
 if str(AGENT_DIR) not in sys.path:
@@ -64,7 +63,7 @@ from starlette.responses import PlainTextResponse  # noqa: E402
 from starlette.routing import Mount, Route  # noqa: E402
 
 from app import ui  # noqa: E402
-from app.data import load_services, load_state  # noqa: E402
+from app.data import load_services, load_state, portal_config  # noqa: E402
 from app.data.errors import log_tab_error  # noqa: E402,F401  (re-exported)
 from app.data.metrics import load_cycle_velocity_metric, load_health  # noqa: E402
 from app.data.portal_config import public_hostname  # noqa: E402
@@ -135,16 +134,6 @@ def _session_secret() -> str:
 
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_AUTH_ROUTE_URL = "http://localhost:2019/id/portal_auth"  # see portal_config.py
-
-
-def _login_enabled() -> bool:
-    """True if Caddy asks for the portal login."""
-    try:
-        with urlopen(_AUTH_ROUTE_URL, timeout=2) as resp:
-            return resp.status == 200
-    except OSError:
-        return False
 
 
 def _is_private_name(host: str) -> bool:
@@ -199,15 +188,33 @@ def _csrf_guard(req):
         netloc != public
         and urlsplit(source).scheme == "http"
         and not _is_private_name(urlsplit(source).hostname or "")
-        and not _login_enabled()
+        and not portal_config.login_enabled()
     ):
         return PlainTextResponse(
-            f"Blocked: {netloc} is not a known address of this portal. Turn on the "
-            "portal login, or run: uv run python scripts/portal_config.py hostname "
-            f"--set http://{netloc}",
+            f"Blocked: {netloc} is not a known address of this portal. Run this in "
+            "the agent container, then try again: uv run python "
+            f"scripts/portal_config.py hostname --set http://{netloc}",
             status_code=403,
         )
     return None
+
+
+def _first_run() -> bool:
+    return ((load_state() or {}).get("cycle_number", 0) or 0) == 0
+
+
+def _setup_guard(req):
+    """During the first-run setup, allow nothing until a login exists.
+
+    Anyone who can open the portal can command the agent, so the first step of
+    the setup is not optional: hiding the other pages would not be enough.
+    """
+    path = req.url.path.removeprefix(BASE_PATH.rstrip("/"))
+    if path in ("", "/", "/healthz", "/first-run/login") or path.startswith("/static/"):
+        return None
+    if not _first_run() or portal_config.login_enabled():
+        return None
+    return PlainTextResponse("Create the portal login first.", status_code=403)
 
 
 # ── App ───────────────────────────────────────────────────────────────────
@@ -245,7 +252,7 @@ portal = FastHTML(
     session_cookie="portal_session",
     sess_path="/",
     title=PORTAL_TITLE,
-    before=_csrf_guard,
+    before=[_csrf_guard, _setup_guard],
 )
 rt = portal.route
 portal.static_route_exts(
@@ -577,8 +584,13 @@ def render_drawer(req, sess):
 # ── Pages ─────────────────────────────────────────────────────────────────
 @rt("/")
 def index(req, sess, tab: str = ""):
-    state = load_state() or {}
-    if (state.get("cycle_number", 0) or 0) == 0:
+    if _first_run():
+        if not portal_config.login_enabled():
+            # No status header: it polls a route that is blocked until then.
+            return Title(f"{PORTAL_TITLE} — Setup"), Div(
+                Div(safe_render("first_run", "First Run", req, sess), cls="content"),
+                cls="first-run-page",
+            )
         return Title(f"{PORTAL_TITLE} — Setup"), Div(
             Div(
                 Div(

@@ -140,7 +140,9 @@ class TestFirstRun:
         self.goals.unlink(missing_ok=True)
         self.config.unlink(missing_ok=True)
         from app import first_run
-        from app.data import _cache_clear_all
+        from app.data import _cache_clear_all, portal_config
+
+        monkeypatch.setattr(portal_config, "login_enabled", lambda: True)
 
         _cache_clear_all()
         self.started = []

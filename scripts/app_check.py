@@ -233,6 +233,9 @@ def _run_checks(sandbox: Path) -> tuple[list[str], list[str]]:
     except Exception as e:
         return [f"Portal import raised: {type(e).__name__}: {e}"], []
 
+    # Before the first-run login exists every tab is blocked; check them anyway.
+    portal_main.portal_config.login_enabled = lambda: True
+
     client = TestClient(server.asgi)
     return (
         check_server_render(client, portal_main),
