@@ -77,7 +77,7 @@ uv run python scripts/portal_config.py timezone --clear
 
 Manage basic HTTP authentication via Caddy Admin API. Credentials are stored in KeePass for persistence across Caddy restarts.
 
-When enabled, the portal requires username/password authentication via HTTP Basic Auth. Auth is automatically re-applied after Caddy restarts by `bootstrap.sh`.
+When enabled, the portal requires username/password authentication via HTTP Basic Auth. `/webhook/*` and `/external-agent/*` are excluded: webhooks are public, and the external agent API checks a per-agent secret itself. `bootstrap.sh` starts Caddy with the saved login already loaded, so the portal is never open without it. If KeePass or the saved login cannot be read, the portal is locked (503) until it can; `/webhook/*` and `/external-agent/*` keep working.
 
 **Flags:**
 
@@ -85,7 +85,8 @@ When enabled, the portal requires username/password authentication via HTTP Basi
 |------|-------------|
 | `--enable USER:PASS` | Enable auth with credentials |
 | `--disable` | Remove auth and delete credentials from KeePass |
-| `--reapply` | Re-apply auth from KeePass (post-restart, called by bootstrap.sh) |
+| `--reapply` | Re-apply auth from KeePass to a running Caddy |
+| `--build-config CADDYFILE` | Print Caddy JSON with the saved login included (used by bootstrap.sh) |
 | `--show` | Display current credentials |
 | `--rollback` | Force-remove auth route (escape hatch) |
 
@@ -101,7 +102,7 @@ uv run python scripts/portal_config.py auth --show
 # Disable authentication
 uv run python scripts/portal_config.py auth --disable
 
-# Re-apply after Caddy restart (automated by bootstrap.sh)
+# Re-apply to a running Caddy, e.g. after a manual `caddy reload`
 uv run python scripts/portal_config.py auth --reapply
 
 # Emergency rollback
@@ -111,7 +112,7 @@ uv run python scripts/portal_config.py auth --rollback
 **How auth works:**
 
 1. **Enable**: Generates bcrypt hash via `caddy hash-password`, adds auth route to Caddy via Admin API, stores credentials in KeePass (`System/PORTAL_BASIC_AUTH`)
-2. **Reapply**: Called automatically by `bootstrap.sh` on startup to restore auth from KeePass if it exists
+2. **Startup**: `bootstrap.sh` runs `--build-config` and starts Caddy from the result. If that fails it starts `Caddyfile.locked` and retries every 10s. To recover from a broken saved login, run `uv run python scripts/keepass.py delete PORTAL_BASIC_AUTH` in the container, then `--enable` again
 3. **Disable**: Removes Caddy route via Admin API, deletes KeePass entry
 4. **Rollback**: Emergency cleanup if auth is stuck (removes route without KeePass validation)
 
@@ -136,7 +137,7 @@ The script uses atomic updates via `save_portal_config()` from `app/data/write.p
 
 ## Integration
 
-- **bootstrap.sh**: Automatically runs `portal_config.py auth --reapply` on startup (line 100)
+- **bootstrap.sh**: Runs `portal_config.py auth --build-config` before starting Caddy
 - **heartbeat.sh**: Reads `timezone` from `portal_config.json` for log timestamps (line 66-69)
 - **chat.py**: Reads `public_url` from `portal_config.json` for system prompt injection
 - **Portal UI**: System tab → Run Script section exposes all commands

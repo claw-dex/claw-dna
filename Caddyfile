@@ -4,27 +4,52 @@
 }
 
 :8080 {
-    # Streamlit dashboard (baseUrlPath=/app/ handles the prefix)
+    # Web portal (FastHTML/uvicorn; the app is mounted at /app/ itself, so no prefix strip)
     handle /app/* {
         reverse_proxy localhost:8081
     }
 
-    # File browser for entire filesystem
-    handle /_/* {
-        @blocked_credentials path /home/agent/.config/gws /home/agent/.config/gws/* /home/agent/.keepass /home/agent/.keepass/* /home/agent/.ssh /home/agent/.ssh/*
+    # File browser, limited to /agent (nothing else on the filesystem is served)
+    redir /_/agent /_/agent/
+    handle /_/agent/* {
+        @blocked_credentials path */.keepass */.keepass/* */.ssh */.ssh/*
         respond @blocked_credentials 403
 
-        root * /
-        uri strip_prefix /_
+        # Full backups contain credentials; copy them with docker cp or scp.
+        @blocked_backups path /backup /backup/* */agent_full_backup_*
+        respond @blocked_backups 403
+
+        # Logs can contain tokens; the portal shows them instead.
+        @blocked_logs path /memory/logs /memory/logs/*
+        respond @blocked_logs 403
+
+        # Files here may come from other people. The sandbox stops an HTML or
+        # SVG file from acting as the logged-in portal user. PDFs do not open
+        # in a sandbox, and folder listings are made by Caddy itself.
+        header X-Content-Type-Options nosniff
+        @sandboxed not path *.pdf */
+        header @sandboxed Content-Security-Policy "sandbox allow-scripts allow-popups allow-downloads"
+
+        root * /agent
+        uri strip_prefix /_/agent
         file_server browse {
             index .disabled
         }
+    }
+    handle /_/* {
+        respond 404
     }
 
     # Generic webhook receiver
     handle /webhook/* {
         uri strip_prefix /webhook
         reverse_proxy localhost:8082
+    }
+
+    # External agent API (the service checks a per-agent secret itself)
+    handle /external-agent/* {
+        uri strip_prefix /external-agent
+        reverse_proxy localhost:8083
     }
 
     # Home page

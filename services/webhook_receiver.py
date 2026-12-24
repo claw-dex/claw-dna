@@ -11,6 +11,12 @@ writes them to /agent/messages/inbox.json for agent processing.
   and logs full payload to webhook_receiver.log for audit
 - GET/HEAD/OPTIONS: returns 200 without recording (probes/preflights)
 
+Sub-handler registration:
+  Registered handlers in HANDLERS own a URL path prefix and take over all
+  requests (every HTTP method) to that path — bypassing the default
+  inbox-writing behavior. Put handlers in
+  services/webhook/*_handler.py modules; none are registered by default.
+
 Setup:
   Start via service manager:
     uv run python scripts/service_manager.py start webhook_receiver 8082 -- uv run python services/webhook_receiver.py
@@ -21,6 +27,7 @@ Management:
   uv run python scripts/service_manager.py list                     # list all services
 """
 
+import io
 import json
 import signal
 import sys
@@ -28,7 +35,7 @@ import time
 import logging
 import threading
 from datetime import datetime, timezone
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -36,28 +43,87 @@ from shared import surface_error, write_to_inbox
 
 # --- Paths ---
 BASE = Path("/agent")
-LOG_DIR        = BASE / "memory" / "logs"
-LOG_FILE       = LOG_DIR / "webhook_receiver.log"
-HEARTBEAT_DIR  = BASE / "memory" / "heartbeats"
+LOG_DIR = BASE / "memory" / "logs"
+LOG_FILE = LOG_DIR / "webhook_receiver.log"
+HEARTBEAT_DIR = BASE / "memory" / "heartbeats"
 HEARTBEAT_FILE = HEARTBEAT_DIR / "webhook_receiver.heartbeat"
 
 # --- Config ---
-WEBHOOK_PORT  = 8082
+WEBHOOK_PORT = 8082
 MAX_BODY_SIZE = 1_048_576  # 1 MB
+REQUEST_TIMEOUT = 15  # seconds a client may stall before it is dropped
+INBOX_PART_MAX = 4096  # longest query, header list or body kept in the inbox
+
+# Headers that carry credentials: never logged, never put in the inbox.
+SENSITIVE_HEADERS = {
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "x-webhook-secret",
+    "x-hub-signature",
+    "x-hub-signature-256",
+    "x-auth-token",
+}
+# Headers left out of the inbox: added by Caddy, or of no use to the agent.
+_PROXY_HEADERS = {
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "host",
+}
 
 # --- Logging ---
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-HEARTBEAT_DIR.mkdir(parents=True, exist_ok=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE),
-        logging.StreamHandler(sys.stdout),
-    ],
-)
 log = logging.getLogger("webhook_receiver")
+
+
+def _setup_logging():
+    """Create log/heartbeat dirs and attach handlers.
+
+    Deferred to main() so the module can be imported on hosts without /agent
+    (e.g. tests, dev machines).
+    """
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    HEARTBEAT_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(LOG_FILE),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sub-handler registry
+# ---------------------------------------------------------------------------
+# Each handler owns a URL path prefix (matched after Caddy strips /webhook).
+# Registered handlers take over all HTTP methods on their path; unmatched
+# paths fall through to the default inbox-writing behavior.
+# Add new handlers as a one-line import + append.
+
+HANDLERS: list = []
+# Requests run in threads, but sub-handlers run one at a time so they may keep
+# plain in-memory state.
+_HANDLER_LOCK = threading.Lock()
+
+
+def _find_handler(path: str):
+    """Return the first registered handler whose path_prefix matches, or None.
+
+    A prefix matches when the URL path equals it exactly or starts with
+    ``prefix + "/"`` (so "/foo" does not accidentally match "/foobar").
+    """
+    for h in HANDLERS:
+        prefix = getattr(h, "path_prefix", None)
+        if not prefix:
+            continue
+        if path == prefix or path.startswith(prefix + "/"):
+            return h
+    return None
 
 
 def _write_heartbeat():
@@ -71,7 +137,32 @@ def _write_heartbeat():
 # HTTP handler
 # ---------------------------------------------------------------------------
 
+
+def _clip(text: str) -> str:
+    """Shorten *text* for the inbox; the log keeps the full payload."""
+    if len(text) <= INBOX_PART_MAX:
+        return text
+    return (
+        text[:INBOX_PART_MAX] + f"\n[truncated {len(text) - INBOX_PART_MAX} bytes"
+        " — full payload in webhook_receiver.log]"
+    )
+
+
 class WebhookHandler(BaseHTTPRequestHandler):
+    timeout = REQUEST_TIMEOUT
+
+    def _drop_stalled_client(self):
+        """Answer a client that stopped sending its body, then hang up.
+
+        Not a service error: reporting it would let anyone trigger self-heal.
+        """
+        log.warning(f"{self.command} from {self.client_address[0]} timed out")
+        self.close_connection = True
+        try:
+            self._send_json(408, {"status": "timeout"})
+        except OSError:
+            pass
+
     def log_message(self, format, *args):
         log.debug(f"HTTP: {format % args}")
 
@@ -84,14 +175,67 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":  # HEAD must not include a body (RFC 9110 §9.3.2)
             self.wfile.write(body)
 
+    def _read_body(self) -> bytes:
+        """The request body, up to MAX_BODY_SIZE."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (ValueError, TypeError):
+            length = 0
+        return self.rfile.read(min(length, MAX_BODY_SIZE)) if length > 0 else b""
+
+    def _dispatch_to_subhandler(self) -> bool:
+        """If a registered sub-handler owns this path, let it handle the request.
+
+        Returns True when a handler took over (response already sent), False
+        otherwise. A crashing handler must not take down the server — log the
+        error, try to send a 500, and return True so the default logic does
+        not also write a response.
+        """
+        parsed = urlparse(self.path)
+        handler = _find_handler(parsed.path)
+        if handler is None:
+            return False
+        # Read the body first: a stalled client must not hold the lock.
+        try:
+            self.rfile = io.BytesIO(self._read_body())
+        except TimeoutError:
+            self._drop_stalled_client()
+            return True
+        try:
+            with _HANDLER_LOCK:
+                handler.handle(self)
+        except Exception as e:
+            log.error(
+                f"Sub-handler {type(handler).__name__} failed on "
+                f"{self.command} {parsed.path}: {e}",
+                exc_info=True,
+            )
+            surface_error(
+                "webhook_receiver",
+                e,
+                context=f"sub-handler {type(handler).__name__} "
+                f"{self.command} {parsed.path}",
+            )
+            try:
+                self._send_json(500, {"status": "error"})
+            except Exception:
+                pass
+        return True
+
     def _handle_read_request(self):
         """Handle GET/HEAD/OPTIONS: respond 200 without recording."""
+        if self._dispatch_to_subhandler():
+            return
         parsed = urlparse(self.path)
-        log.debug(f"{self.command} {parsed.path} from {self.client_address[0]} (not recorded)")
+        log.debug(
+            f"{self.command} {parsed.path} from {self.client_address[0]} (not recorded)"
+        )
         self._send_json(200, {"status": "ok"})
 
     def _handle_write_request(self):
         """Handle POST/PUT/DELETE/PATCH: write event to inbox.json."""
+        if self._dispatch_to_subhandler():
+            return
         try:
             parsed = urlparse(self.path)
 
@@ -100,9 +244,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 content_length = int(self.headers.get("Content-Length") or 0)
             except (ValueError, TypeError):
                 content_length = 0
-            body_raw = b""
-            if content_length > 0:
-                body_raw = self.rfile.read(min(content_length, MAX_BODY_SIZE))
+            body_raw = self._read_body()
 
             # Attempt JSON parse, fall back to text
             body_text = body_raw.decode("utf-8", errors="replace") if body_raw else ""
@@ -121,7 +263,10 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 "method": self.command,
                 "path": parsed.path,
                 "query": parse_qs(parsed.query),
-                "headers": dict(self.headers),
+                "headers": {
+                    k: "[redacted]" if k.lower() in SENSITIVE_HEADERS else v
+                    for k, v in self.headers.items()
+                },
                 "body": body_parsed if body_parsed is not None else body_text,
                 "body_type": "json" if body_parsed is not None else "text",
                 "content_length": content_length,
@@ -134,45 +279,37 @@ class WebhookHandler(BaseHTTPRequestHandler):
             # Sanitize payload into human-readable content string for inbox
             query_str = f"?{parsed.query}" if parsed.query else ""
 
-            # Strip headers that are injected by the infrastructure (Caddy proxy)
-            # or that carry sensitive credentials — these are irrelevant/unsafe in inbox
-            _SKIP_HEADERS = {
-                # Caddy-injected
-                "via", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
-                "x-real-ip",
-                # Infrastructure noise
-                "host",
-                # Sensitive credentials
-                "authorization", "cookie", "x-api-key",
-                "x-webhook-secret", "x-hub-signature", "x-hub-signature-256",
-                "x-auth-token",
-            }
             header_pairs = ", ".join(
-                f"{k}: {v}" for k, v in self.headers.items()
-                if k.lower() not in _SKIP_HEADERS
+                f"{k}: {v}"
+                for k, v in self.headers.items()
+                if k.lower() not in SENSITIVE_HEADERS | _PROXY_HEADERS
             )
 
-            body_str = (
-                json.dumps(body_parsed) if body_parsed is not None else body_text
-            )
-            _INBOX_BODY_MAX = 4096  # 4 KB — full payload already in webhook_receiver.log
-            if len(body_str) > _INBOX_BODY_MAX:
-                body_str = body_str[:_INBOX_BODY_MAX] + f"\n[truncated {len(body_str) - _INBOX_BODY_MAX} bytes — full payload in webhook_receiver.log]"
-
-            content_parts = [f"{self.command} {parsed.path}{query_str}"]
+            body_str = json.dumps(body_parsed) if body_parsed is not None else body_text
+            content_parts = [_clip(f"{self.command} {parsed.path}{query_str}")]
             if header_pairs:
-                content_parts.append(f"Headers: {header_pairs}")
+                content_parts.append(f"Headers: {_clip(header_pairs)}")
             if body_str:
-                content_parts.append(f"Body: {body_str}")
+                content_parts.append(f"Body: {_clip(body_str)}")
             content_parts.append(f"From: {self.client_address[0]}")
             content = "\n".join(content_parts)
+
+            # transport="webhook" (delivery medium); source = the originating
+            # system from the ?source= query param (e.g. github, ci) when given.
+            # Omit source when unknown — never duplicate "webhook" into source.
+            _src_vals = parse_qs(parsed.query).get("source")
+            from_obj = {"transport": "webhook"}
+            if _src_vals and _src_vals[0]:
+                from_obj["source"] = _src_vals[0]
 
             inbox_item = {
                 "type": "event",
                 "content": content,
                 "timestamp": now,
                 "received_at": now,
-                "source": "webhook",
+                # Structured origin. No user identity / channel — webhook events
+                # are system events, not replyable.
+                "from": from_obj,
                 "priority": 3,
             }
 
@@ -181,9 +318,13 @@ class WebhookHandler(BaseHTTPRequestHandler):
             if success:
                 self._send_json(200, {"status": "received"})
             else:
-                log.error(f"Failed to write inbox item for {self.command} {parsed.path}")
+                log.error(
+                    f"Failed to write inbox item for {self.command} {parsed.path}"
+                )
                 self._send_json(500, {"status": "error", "detail": "failed to persist"})
 
+        except TimeoutError:
+            self._drop_stalled_client()
         except Exception as e:
             log.error(f"Error handling {self.command} {self.path}: {e}", exc_info=True)
             surface_error("webhook_receiver", e, context=f"{self.command} {self.path}")
@@ -193,26 +334,39 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 pass
 
     # Route methods to handlers
-    do_GET     = _handle_read_request
-    do_HEAD    = _handle_read_request
+    do_GET = _handle_read_request
+    do_HEAD = _handle_read_request
     do_OPTIONS = _handle_read_request
-    do_POST    = _handle_write_request
-    do_PUT     = _handle_write_request
-    do_DELETE  = _handle_write_request
-    do_PATCH   = _handle_write_request
+    do_POST = _handle_write_request
+    do_PUT = _handle_write_request
+    do_DELETE = _handle_write_request
+    do_PATCH = _handle_write_request
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
+
 def main():
+    _setup_logging()
     log.info("=" * 60)
     log.info("Webhook Receiver starting up")
     log.info("=" * 60)
 
+    # Start sub-handlers. A failure here must not prevent the generic receiver
+    # from serving — a single bad handler self-disables via its own logging.
+    for h in HANDLERS:
+        name = type(h).__name__
+        prefix = getattr(h, "path_prefix", "<no-prefix>")
+        try:
+            h.start()
+            log.info(f"Registered sub-handler {name} on {prefix}")
+        except Exception as e:
+            log.error(f"Sub-handler {name} start() failed: {e}", exc_info=True)
+
     # Start HTTP server in a thread
-    server = HTTPServer(("0.0.0.0", WEBHOOK_PORT), WebhookHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", WEBHOOK_PORT), WebhookHandler)
     serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
     serve_thread.start()
     log.info(f"HTTP server started on port {WEBHOOK_PORT}")
@@ -237,8 +391,16 @@ def main():
         log.info("Shutdown via KeyboardInterrupt")
     finally:
         log.info("Cleaning up...")
+        # Stop the HTTP server first so no new requests land on sub-handlers
+        # while they are tearing down their state.
         server.shutdown()
         serve_thread.join(timeout=5)
+        for h in HANDLERS:
+            name = type(h).__name__
+            try:
+                h.shutdown()
+            except Exception as e:
+                log.warning(f"Sub-handler {name} shutdown() failed: {e}")
         log.info("Webhook Receiver stopped.")
 
 

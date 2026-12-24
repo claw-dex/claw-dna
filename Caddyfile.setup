@@ -8,20 +8,42 @@
     handle / {
         root * /agent
         rewrite * /setup.html
+        header Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+        header Pragma "no-cache"
+        header Expires "0"
         file_server
     }
 
-    # File browser still accessible during setup (useful for debugging)
-    handle /_/* {
-        @blocked_credentials path /home/agent/.config/gws /home/agent/.config/gws/* /home/agent/.keepass /home/agent/.keepass/* /home/agent/.ssh /home/agent/.ssh/*
+    # File browser (limited to /agent) still accessible during setup (useful for debugging)
+    redir /_/agent /_/agent/
+    handle /_/agent/* {
+        @blocked_credentials path */.keepass */.keepass/* */.ssh */.ssh/*
         respond @blocked_credentials 403
 
-        root * /
-        uri strip_prefix /_
+        # Full backups contain credentials; copy them with docker cp or scp.
+        @blocked_backups path /backup /backup/* */agent_full_backup_*
+        respond @blocked_backups 403
+
+        # Logs can contain tokens; the portal shows them instead.
+        @blocked_logs path /memory/logs /memory/logs/*
+        respond @blocked_logs 403
+
+        # Files here may come from other people. The sandbox stops an HTML or
+        # SVG file from acting as the logged-in portal user. PDFs do not open
+        # in a sandbox, and folder listings are made by Caddy itself.
+        header X-Content-Type-Options nosniff
+        @sandboxed not path *.pdf */
+        header @sandboxed Content-Security-Policy "sandbox allow-scripts allow-popups allow-downloads"
+
+        root * /agent
+        uri strip_prefix /_/agent
         file_server browse
     }
+    handle /_/* {
+        respond 404
+    }
 
-    # Streamlit is not running yet during setup
+    # The portal is not running yet during setup
     handle /app/* {
         respond "Setup in progress — visit / for status." 503
     }

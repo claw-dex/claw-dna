@@ -2,15 +2,20 @@
 # ══════════════════════════════════════════════════════════════
 #  bootstrap.sh — Agent process manager & entrypoint (v1)
 #
-#  Manages 2 services: Caddy (gateway) and Streamlit (dashboard).
+#  Manages 2 services: Caddy (gateway) and the FastHTML portal (uvicorn).
 #
 #  First run:  Starts Caddy (lightweight), polls for auth
-#  Auth:       docker exec -it myagent /agent/agent.sh --auth-status
+#  Auth:       docker exec -it $CONTAINER_NAME /agent/agent.sh --auth-status
 #              (authenticate via the agent CLI's built-in flow)
 #  After auth: Bootstrap auto-completes, no restart needed.
 # ══════════════════════════════════════════════════════════════
 
 set -euo pipefail
+
+# Container name — overridable via `docker run -e CONTAINER_NAME=…`.
+# Used in user-facing help text so copy-pasted docker commands match the
+# name the operator actually chose.
+CONTAINER_NAME="${CONTAINER_NAME:-myagent}"
 
 # ── Colors ───────────────────────────────────────────────────
 CYAN='\033[0;36m'
@@ -54,65 +59,111 @@ is_authenticated() {
 # ── Service management functions ──────────────────────────────
 
 CADDY_PID=""
-STREAMLIT_PID=""
-REAPPLY_PID=""
+PORTAL_PID=""
 
 # Kill any stale processes holding a port before restarting a service.
 # This prevents "port not available" loops when the wrapper PID (uv) exits
-# but its child (the actual streamlit process) keeps the port open.
-kill_stale_streamlit() {
+# but its child (the actual uvicorn portal process) keeps the port open.
+# The pattern includes the port so it only matches the production portal
+# (not e.g. a test server on another port that also runs server:asgi).
+PORTAL_PATTERN="uvicorn server:asgi --host 0.0.0.0 --port 8081"
+PORTAL_HEALTH_URL="http://localhost:8081/app/healthz"
+PORTAL_FAILS=0
+kill_stale_portal() {
     local pids
-    pids=$(pgrep -f "streamlit.*server\.py" 2>/dev/null || true)
+    pids=$(pgrep -f "$PORTAL_PATTERN" 2>/dev/null || true)
     if [ -n "$pids" ]; then
+        # With --reload, the server runs in a worker spawned by the uvicorn
+        # reloader whose command line doesn't match the pattern — kill the
+        # children too so a hung worker can't keep port 8081 bound.
+        for pid in $pids; do pkill -P "$pid" 2>/dev/null || true; done
         echo "$pids" | xargs -r kill 2>/dev/null || true
         sleep 1
     fi
 }
 
+KEEPASS_DB="/home/agent/.keepass/credentials.kdbx"
+CADDY_LOCKED=false
+CADDY_ARGS=()
+CADDY_INPUT=""
+
+# Choose what Caddy loads for Caddyfile $1, with portal auth already included,
+# so port 8080 is never open without the login. If the login cannot be read,
+# use the locked config instead (fail closed); watchdog_loop keeps retrying.
+select_caddy_config() {
+    CADDY_LOCKED=false
+    CADDY_INPUT=""
+    if [ ! -e "$KEEPASS_DB" ]; then
+        # No credential store yet, so auth cannot have been enabled.
+        CADDY_ARGS=(--config "$1" --adapter caddyfile)
+    elif CADDY_INPUT=$(cd /agent && timeout -k 5 60 uv run python \
+            scripts/portal_config.py auth --build-config "$1") && [ -n "$CADDY_INPUT" ]; then
+        CADDY_ARGS=(--config -)
+    else
+        CADDY_LOCKED=true
+        CADDY_INPUT=""
+        CADDY_ARGS=(--config /agent/Caddyfile.locked --adapter caddyfile)
+    fi
+}
+
+warn_if_locked() {
+    if [ "$CADDY_LOCKED" = true ]; then
+        warn "Could not load the portal login from KeePass — portal locked, retrying every 10s"
+    fi
+}
+
+run_caddy() {
+    select_caddy_config "$1"
+    warn_if_locked
+    caddy run "${CADDY_ARGS[@]}" <<< "$CADDY_INPUT" &
+    CADDY_PID=$!
+}
+
 start_caddy() {
     echo -e "${DIM}[$(date -Is)] Starting Caddy gateway on port 8080...${NC}"
-    caddy run --config /agent/Caddyfile --adapter caddyfile &
-    CADDY_PID=$!
+    run_caddy /agent/Caddyfile
 }
 
 start_caddy_setup() {
     echo -e "${DIM}[$(date -Is)] Starting Caddy gateway (setup mode) on port 8080...${NC}"
-    caddy run --config /agent/Caddyfile.setup --adapter caddyfile &
-    CADDY_PID=$!
+    run_caddy /agent/Caddyfile.setup
 }
 
-reload_caddy_production() {
-    echo -e "${DIM}[$(date -Is)] Switching Caddy to production config...${NC}"
-    caddy reload --config /agent/Caddyfile --adapter caddyfile 2>&1 || {
+# Load the config picked by select_caddy_config into the running Caddy.
+apply_caddy_config() {
+    caddy reload "${CADDY_ARGS[@]}" <<< "$CADDY_INPUT" 2>&1 || {
         warn "Caddy reload failed — restarting with production config"
-        kill $CADDY_PID 2>/dev/null
+        kill $CADDY_PID 2>/dev/null || true
         wait $CADDY_PID 2>/dev/null || true
         start_caddy
     }
 }
 
-start_streamlit() {
-    kill_stale_streamlit
-    echo -e "${DIM}[$(date -Is)] Starting Streamlit on port 8081...${NC}"
-    cd /agent && uv run streamlit run server.py --server.baseUrlPath /app/ --server.enableCORS=false --server.enableXsrfProtection=false &
-    STREAMLIT_PID=$!
+reload_caddy_production() {
+    echo -e "${DIM}[$(date -Is)] Switching Caddy to production config...${NC}"
+    select_caddy_config /agent/Caddyfile
+    warn_if_locked
+    apply_caddy_config
 }
 
-_reapply_portal_auth() {
-    local ready=false
-    for i in 1 2 3 4 5; do
-        if curl -sf http://localhost:2019/config/ >/dev/null 2>&1; then
-            ready=true
-            break
-        fi
-        sleep 1
-    done
-    if [ "$ready" = false ]; then
-        echo -e "${YELLOW}[$(date -Is)] Caddy admin API not ready after 5s — skipping auth reapply${NC}"
-        return
+# Leave the locked config as soon as the portal login can be read again.
+try_unlock_caddy() {
+    select_caddy_config /agent/Caddyfile
+    if [ "$CADDY_LOCKED" = false ]; then
+        success "Portal login loaded — unlocking the portal"
+        apply_caddy_config
     fi
-    cd /agent && uv run python scripts/portal_config.py auth --reapply 2>&1 | \
-        while read -r line; do echo -e "${DIM}[$(date -Is)] $line${NC}"; done
+}
+
+start_portal() {
+    kill_stale_portal
+    echo -e "${DIM}[$(date -Is)] Starting portal (FastHTML/uvicorn) on port 8081...${NC}"
+    # Portal is mounted at /app/ inside the app (see app/main.py); --reload
+    # hot-reloads on any .py change under app/ (the shell + all tab modules).
+    cd /agent && uv run uvicorn server:asgi --host 0.0.0.0 --port 8081 \
+        --reload --reload-dir /agent/app --proxy-headers --forwarded-allow-ips '*' &
+    PORTAL_PID=$!
+    PORTAL_FAILS=0
 }
 
 start_services() {
@@ -122,31 +173,34 @@ start_services() {
     else
         start_caddy
     fi
-    start_streamlit
-    # Delay portal-auth reapply until after Streamlit is up to avoid CPU contention
-    {
-        sleep 4  # give Streamlit time to start
-        _reapply_portal_auth
-    } &
-    REAPPLY_PID=$!
-    echo -e "${DIM}[$(date -Is)] All services started (Caddy=$CADDY_PID, Streamlit=$STREAMLIT_PID)${NC}"
+    start_portal
+    echo -e "${DIM}[$(date -Is)] All services started (Caddy=$CADDY_PID, Portal=$PORTAL_PID)${NC}"
 }
 
 cleanup() {
     echo -e "\n${DIM}[$(date -Is)] Shutting down services...${NC}"
-    kill $CADDY_PID $STREAMLIT_PID $REAPPLY_PID 2>/dev/null
-    # Also kill any child processes (uv spawns streamlit as a child)
-    kill_stale_streamlit
+    kill $CADDY_PID $PORTAL_PID 2>/dev/null
+    # Also kill any child processes (uv spawns uvicorn as a child)
+    kill_stale_portal
     wait
     exit 0
 }
 
 trap cleanup SIGTERM SIGINT
 
-# Check if Streamlit is actually alive (not just the uv wrapper PID).
-# uv exits after spawning streamlit, so we check for the real process.
-is_streamlit_alive() {
-    pgrep -f "streamlit.*server\.py" >/dev/null 2>&1
+# Check if the portal is actually alive (not just the uv wrapper PID).
+# uv exits after spawning uvicorn, so we check for the real process — and,
+# because the uvicorn reloader parent keeps running (and port 8081 bound)
+# even if its worker dies or hangs, also probe the health endpoint. Allow
+# up to 3 consecutive failed probes (~30s) to ride out startup and reloads.
+is_portal_alive() {
+    pgrep -f "$PORTAL_PATTERN" >/dev/null 2>&1 || return 1
+    if [ "$(curl -s --max-time 5 "$PORTAL_HEALTH_URL" 2>/dev/null)" = "ok" ]; then
+        PORTAL_FAILS=0
+        return 0
+    fi
+    PORTAL_FAILS=$((PORTAL_FAILS + 1))
+    [ "$PORTAL_FAILS" -lt 3 ]
 }
 
 watchdog_loop() {
@@ -157,11 +211,12 @@ watchdog_loop() {
         if ! kill -0 $CADDY_PID 2>/dev/null; then
             warn "Caddy crashed — restarting..."
             start_caddy
-            _reapply_portal_auth &
+        elif [ "$CADDY_LOCKED" = true ]; then
+            try_unlock_caddy
         fi
-        if ! is_streamlit_alive; then
-            warn "Streamlit crashed — restarting..."
-            start_streamlit
+        if ! is_portal_alive; then
+            warn "Portal crashed — restarting..."
+            start_portal
         fi
     done
 }
@@ -246,13 +301,17 @@ else
     echo -e "  ${YELLOW}║  Authentication required — run from another terminal: ║${NC}"
     echo -e "  ${YELLOW}╠═══════════════════════════════════════════════════════╣${NC}"
     echo -e "  ${YELLOW}║                                                       ║${NC}"
-    echo -e "  ${YELLOW}║${NC}  ${BOLD}docker exec -it myagent claude${NC}                       ${YELLOW}║${NC}"
+    echo -e "  ${YELLOW}║${NC}  ${BOLD}docker exec -it ${CONTAINER_NAME} claude${NC}                       ${YELLOW}║${NC}"
     echo -e "  ${YELLOW}║                                                       ║${NC}"
     echo -e "  ${YELLOW}╚═══════════════════════════════════════════════════════╝${NC}"
     echo ""
     echo -e "  ${DIM}Starting Caddy gateway while waiting for auth...${NC}"
-    echo -e "  ${DIM}(lightweight — Streamlit starts after authentication)${NC}"
+    echo -e "  ${DIM}(lightweight — the portal starts after authentication)${NC}"
     echo ""
+
+    # Render setup.html with the current container name so the shown
+    # `docker exec` command matches what the operator ran.
+    sed -i "s|__CONTAINER_NAME__|${CONTAINER_NAME}|g" /agent/setup.html
 
     # Start Caddy in setup mode — serves setup.html at / while waiting for auth
     start_caddy_setup
@@ -329,16 +388,16 @@ echo ""
 echo -e "  ${CYAN}1.${NC} Portal: ${BOLD}http://localhost:8080/app/${NC}"
 echo ""
 echo -e "  ${CYAN}2.${NC} Commit authenticated state ${DIM}(from another terminal):${NC}"
-echo -e "     ${BOLD}docker commit myagent myagent:authenticated${NC}"
+echo -e "     ${BOLD}docker commit ${CONTAINER_NAME} ${CONTAINER_NAME}:authenticated${NC}"
 echo ""
 echo -e "  ${CYAN}3.${NC} Open the portal and enter your first goal:"
 echo -e "     ${BOLD}http://localhost:8080/app/${NC}"
-echo -e "     ${DIM}The Streamlit UI will trigger the first heartbeat automatically.${NC}"
+echo -e "     ${DIM}The portal will trigger the first heartbeat automatically.${NC}"
 echo ""
 echo -e "  ${CYAN}4.${NC} Or start the orchestrator:"
 echo -e "     ${BOLD}./orchestrator.sh${NC}"
 echo ""
-echo -e "${DIM}Logs: docker logs -f myagent${NC}"
+echo -e "${DIM}Logs: docker logs -f ${CONTAINER_NAME}${NC}"
 echo ""
 # Run the watchdog loop to monitor services and restart if they crash (loops indefinitely)
 watchdog_loop

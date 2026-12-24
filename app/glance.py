@@ -1,15 +1,40 @@
-"""Quick-glance dashboard — compact Goals/Inbox/Outbox summary above the chat."""
+"""Quick Glance — drawer pane (``#section-glance``).
 
-import html as _html
+Compact Goals / Inbox / Outbox / Reminders summary plus the next upcoming
+scheduled tasks.
+The pane outlives tab navigation, so it polls every 60s (skipped while the user
+is hovering / reading an expanded row); Command Center write actions also
+refresh it out-of-band.
+
+Routes:
+    GET  /glance?filter=X        → re-rendered section (filter switch / poll)
+    POST /glance/reminder/done   → delete a fired reminder, re-render the section
+"""
+
+from __future__ import annotations
+
+import json
 from datetime import datetime, timedelta, timezone
 
-import streamlit as st
+from fasthtml.common import A, Code, Details, Div, Span, Strong, Style, Summary
 
-from app.data import load_goals, load_inbox, load_outbox, load_scheduled_tasks
-from app.shared import _badge, _STATUS_COLORS, _TYPE_COLORS, parse_dt
+from app import ui
+from app.data import (
+    delete_scheduled_task,
+    load_goals,
+    load_inbox,
+    load_inbox_history,
+    load_outbox,
+    load_scheduled_tasks,
+)
+from app.shared import parse_dt
 
+FILTERS = ["All", "Goals", "Inbox", "Outbox", "Upcoming", "Reminders"]
 MAX_ITEMS = 10
 CONTAINER_HEIGHT = 320
+MAX_UPCOMING = 5
+
+_INBOX_TONES = {"goal": "info", "message": "accent", "bash": "warning"}
 
 
 def _time_ago(ts_str):
@@ -33,116 +58,139 @@ def _time_ago(ts_str):
 
 def _extract_ts(item):
     """Extract the best timestamp string for sorting."""
-    return item.get("updated_at") or item.get("created_at") or item.get("timestamp") or ""
+    return (
+        item.get("updated_at") or item.get("created_at") or item.get("timestamp") or ""
+    )
 
 
-def _build_items(goals, inbox, outbox, filter_cat):
+def _build_items(goals, inbox, outbox, reminders, filter_cat):
     """Build a unified list of compact display items, newest-first."""
     items = []
+    reminder_task_ids = {r["task_id"] for r in reminders}
 
     if filter_cat in ("All", "Goals"):
         # "All" shows only active goals to save space; "Goals" shows everything
         _active_statuses = ("in_progress", "pending")
-        goal_list = goals if filter_cat == "Goals" else [
-            g for g in goals if g.get("status") in _active_statuses
-        ]
+        goal_list = (
+            goals
+            if filter_cat == "Goals"
+            else [g for g in goals if g.get("status") in _active_statuses]
+        )
         for g in goal_list:
-            status = g.get("status", "pending")
-            items.append({
-                "cat": "goal",
-                "icon": "🎯",
-                "badge_text": status.replace("_", " ").replace("-", " "),
-                "badge_color": _STATUS_COLORS.get(status, "#666"),
-                "text": g.get("goal") or g.get("content") or "",
-                "ts": _extract_ts(g),
-                "pinned": False,
-                "raw": g,
-            })
+            status = str(g.get("status") or "pending")
+            items.append(
+                {
+                    "cat": "goal",
+                    "icon": "🎯",
+                    "badge_text": status.replace("_", " ").replace("-", " "),
+                    "tone": ui.status_tone(status),
+                    "text": g.get("goal") or g.get("content") or "",
+                    "ts": _extract_ts(g),
+                    "pinned": False,
+                    "raw": g,
+                }
+            )
 
     if filter_cat in ("All", "Inbox"):
         for item in inbox:
+            # Entries queued by a reminder firing are already represented by
+            # the reminder row.
+            if item.get("task_id") in reminder_task_ids:
+                continue
             cmd_t = item.get("type", "?")
-            items.append({
-                "cat": "inbox",
-                "icon": "📥",
-                "badge_text": cmd_t,
-                "badge_color": _TYPE_COLORS.get(cmd_t, "#666"),
-                "text": item.get("content") or "",
-                "ts": item.get("timestamp") or "",
-                "pinned": False,
-                "raw": item,
-            })
+            items.append(
+                {
+                    "cat": "inbox",
+                    "icon": "📥",
+                    "badge_text": cmd_t,
+                    "tone": _INBOX_TONES.get(cmd_t, "neutral"),
+                    "text": item.get("content") or "",
+                    "ts": item.get("timestamp") or "",
+                    "pinned": False,
+                    "raw": item,
+                }
+            )
 
     if filter_cat in ("All", "Outbox"):
         for item in outbox:
             is_human = item.get("type") == "needs_human"
-            items.append({
-                "cat": "outbox",
-                "icon": "🔔" if is_human else "📤",
-                "badge_text": "needs human" if is_human else (item.get("type") or "response"),
-                "badge_color": "#F44336" if is_human else "#4CAF50",
-                "text": item.get("subject") or item.get("content") or "",
-                "ts": item.get("timestamp") or "",
-                "pinned": is_human,
-                "raw": item,
-            })
+            items.append(
+                {
+                    "cat": "outbox",
+                    "icon": "🔔" if is_human else "📤",
+                    "badge_text": (
+                        "needs human" if is_human else (item.get("type") or "response")
+                    ),
+                    "tone": "danger" if is_human else "success",
+                    "text": item.get("subject") or item.get("content") or "",
+                    "ts": item.get("timestamp") or "",
+                    "pinned": is_human,
+                    "raw": item,
+                }
+            )
+
+    if filter_cat in ("All", "Reminders"):
+        for r in reminders:
+            items.append(
+                {
+                    "cat": "reminder",
+                    "icon": "🔔",
+                    "badge_text": r["schedule_type"] or "reminder",
+                    "tone": "warning",
+                    "text": r["content"],
+                    "ts": r["ts"],
+                    "pinned": False,
+                    "raw": r,
+                }
+            )
 
     # Sort: pinned items first, then newest-first by timestamp
-    items.sort(key=lambda x: (x["pinned"], x["ts"] != "", x["ts"]), reverse=True)
-
+    items.sort(key=lambda x: (x["pinned"], x["ts"] != "", str(x["ts"])), reverse=True)
     return items
 
 
-def _render_detail(item):
-    """Render full detail content inside an expander."""
-    raw = item["raw"]
-    badge = _badge(item["badge_text"], item["badge_color"])
-    cat = item["cat"]
+def _collect_reminder_rows(tasks, inbox, inbox_history):
+    """Reminders that have fired at least once, newest fire first.
 
-    if cat == "goal":
-        st.markdown(badge, unsafe_allow_html=True)
-        goal_text = raw.get("goal") or raw.get("content") or ""
-        st.markdown(goal_text)
-        source = raw.get("source", "")
-        if source:
-            st.markdown(_badge(f"source: {source}", "#555"), unsafe_allow_html=True)
-        notes = raw.get("notes", "")
-        if notes:
-            st.info(f"**Notes:** {notes}")
-        created_raw = raw.get("created_at", "")
-        updated_raw = raw.get("updated_at", "")
-        if created_raw:
-            st.caption(f"Created: {str(created_raw)[:19].replace('T', ' ')}")
-        if updated_raw and updated_raw != created_raw:
-            st.caption(f"Updated: {str(updated_raw)[:19].replace('T', ' ')}")
-
-    elif cat == "inbox":
-        st.markdown(badge, unsafe_allow_html=True)
-        content = raw.get("content") or ""
-        st.markdown(content)
-        ts = str(raw.get("timestamp", ""))[:19].replace("T", " ")
-        if ts:
-            st.caption(f"Queued: {ts}")
-        priority = raw.get("priority")
-        if priority is not None:
-            st.caption(f"Priority: {priority}")
-
-    elif cat == "outbox":
-        is_human = raw.get("type") == "needs_human"
-        subject = raw.get("subject", "")
-        content = raw.get("content") or ""
-        if is_human:
-            st.warning(f"**{subject or 'Action required'}**\n\n{content}")
-        else:
-            st.markdown(badge, unsafe_allow_html=True)
-            if subject:
-                st.markdown(f"**{subject}**")
-            st.markdown(content)
-        ts = str(raw.get("timestamp", ""))[:19].replace("T", " ")
-        if ts:
-            st.caption(f"Sent: {ts}")
+    Joins inbox + inbox_history entries (by task_id) against the scheduled tasks
+    with source=='reminder'. Reminders that have not fired yet are left out; they
+    show under Upcoming. One row per task, carrying its most recent fire time.
+    """
+    reminder_tasks = {
+        t["id"]: t
+        for t in tasks
+        if isinstance(t, dict) and t.get("source") == "reminder" and t.get("id")
+    }
+    latest = {}  # task_id -> (fired_at, entry)
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    for entry in [*inbox, *inbox_history]:
+        if not isinstance(entry, dict) or entry.get("task_id") not in reminder_tasks:
+            continue
+        tid = entry["task_id"]
+        fired_at = parse_dt(entry.get("timestamp")) or epoch
+        if tid not in latest or fired_at > latest[tid][0]:
+            latest[tid] = (fired_at, entry)
+    return [
+        {
+            "task_id": tid,
+            "content": reminder_tasks[tid].get("content") or entry.get("content") or "",
+            "ts": entry.get("timestamp") or "",
+            "schedule_type": reminder_tasks[tid].get("schedule_type", ""),
+        }
+        for tid, (_, entry) in sorted(
+            latest.items(), key=lambda kv: kv[1][0], reverse=True
+        )
+    ]
 
 
+def _fmt_in(delta: float) -> str:
+    if delta < 60:
+        return f"in {int(delta)}s"
+    if delta < 3600:
+        return f"in {int(delta // 60)}m"
+    if delta < 86400:
+        return f"in {delta / 3600:.1f}h"
+    return f"in {delta / 86400:.1f}d"
 
 
 def _next_trigger(task, now):
@@ -163,15 +211,9 @@ def _next_trigger(task, now):
         delta = (nxt - now).total_seconds()
         if delta <= 0:
             return nxt, "overdue"
-        if delta < 60:
-            return nxt, f"in {int(delta)}s"
-        if delta < 3600:
-            return nxt, f"in {int(delta // 60)}m"
-        if delta < 86400:
-            return nxt, f"in {delta / 3600:.1f}h"
-        return nxt, f"in {delta / 86400:.1f}d"
+        return nxt, _fmt_in(delta)
 
-    elif ttype == "once":
+    if ttype == "once":
         if last_run is not None:
             return None, "already ran"
         run_at = parse_dt(task.get("run_at"))
@@ -180,27 +222,160 @@ def _next_trigger(task, now):
         delta = (run_at - now).total_seconds()
         if delta <= 0:
             return run_at, "overdue"
-        if delta < 60:
-            return run_at, f"in {int(delta)}s"
-        if delta < 3600:
-            return run_at, f"in {int(delta // 60)}m"
-        if delta < 86400:
-            return run_at, f"in {delta / 3600:.1f}h"
-        return run_at, f"in {delta / 86400:.1f}d"
+        return run_at, _fmt_in(delta)
 
-    elif ttype == "cron":
-        schedule = task.get("schedule", "?")
-        return None, f"cron {schedule}"
+    if ttype == "cron":
+        return None, f"cron {task.get('schedule', '?')}"
 
     return None, "?"
 
 
-def _render_upcoming_tasks():
-    """Render up to 5 upcoming scheduled tasks sorted by next trigger time."""
-    tasks = load_scheduled_tasks() or []
-    if not tasks:
-        return
+# ── Rendering ────────────────────────────────────────────────────────────
+_CSS = Style("""
+#glance-root .gl-head { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin:0 0 .5rem; }
+#glance-root .gl-counts { display:flex; flex-wrap:wrap; gap:.6rem; font-size:13px; color:var(--text-2); font-variant-numeric:tabular-nums; }
+#glance-root .gl-counts .alert-count { color:var(--danger); font-weight:600; }
+#glance-root .gl-filter { display:flex; flex-wrap:wrap; gap:2px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-sm); padding:3px; margin:0 0 .7rem; }
+#glance-root .gl-filter a { flex:1 1 auto; text-align:center; padding:.22rem .55rem; border-radius:5px; color:var(--muted); font-size:12.5px; font-weight:500; cursor:pointer; white-space:nowrap; }
+#glance-root .gl-filter a:hover { color:var(--text); text-decoration:none; background:var(--surface-2); }
+#glance-root .gl-filter a.active { background:var(--surface-3); color:var(--text); }
+#glance-root .gl-list { border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); overflow-y:auto; }
+#glance-root .gl-item { border-bottom:1px solid var(--border); }
+#glance-root .gl-item:last-of-type { border-bottom:0; }
+#glance-root .gl-item.pinned { box-shadow:inset 3px 0 0 var(--danger); }
+#glance-root .gl-item > summary { list-style:none; cursor:pointer; display:grid; grid-template-columns:auto auto minmax(0,1fr) auto; align-items:center; gap:.45rem; padding:.45rem .7rem; font-size:13px; }
+#glance-root .gl-item > summary::-webkit-details-marker { display:none; }
+#glance-root .gl-item > summary:hover, #glance-root .gl-item[open] > summary { background:var(--surface-2); }
+#glance-root .gl-text { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--text); }
+#glance-root .gl-age { color:var(--faint); font-size:11.5px; white-space:nowrap; }
+#glance-root .gl-detail { padding:.5rem .8rem .7rem; background:var(--bg-elev); border-top:1px solid var(--border); font-size:13px; }
+#glance-root .gl-tags { display:flex; flex-wrap:wrap; gap:.3rem; margin-bottom:.35rem; }
+#glance-root .gl-reminder { display:flex; align-items:flex-start; border-bottom:1px solid var(--border); }
+#glance-root .gl-reminder > .gl-item { flex:1 1 auto; min-width:0; border-bottom:0; }
+#glance-root .gl-reminder > .ui-btn { margin:.3rem .5rem; }
+#glance-root .gl-more { padding:.45rem .7rem; text-align:center; }
+#glance-root .gl-due { color:var(--danger); }
+""")
 
+
+def _filter(sess) -> str:
+    f = ui.state(sess).get("glance_filter", "All")
+    return f if f in FILTERS else "All"
+
+
+def _filter_bar(active: str):
+    return Div(
+        *[
+            A(
+                f,
+                cls="active" if f == active else "",
+                hx_get=f"glance?filter={f}",
+                hx_target="#glance-root",
+                hx_swap="outerHTML",
+                role="tab",
+                aria_selected="true" if f == active else "false",
+            )
+            for f in FILTERS
+        ],
+        cls="gl-filter",
+        role="tablist",
+        aria_label="Filter",
+    )
+
+
+def _ts_short(v) -> str:
+    return str(v or "")[:19].replace("T", " ")
+
+
+def _md(text):
+    return ui.md(ui.clip(str(text or "")))
+
+
+def _detail(item):
+    """Full detail content of an expanded row."""
+    raw = item["raw"]
+    cat = item["cat"]
+    badge = ui.pill(item["badge_text"], item["tone"])
+    out = []
+    if cat == "goal":
+        tags = [badge]
+        if raw.get("source"):
+            tags.append(ui.pill(f"source: {raw.get('source')}", "neutral"))
+        out.append(Div(*tags, cls="gl-tags"))
+        out.append(_md(raw.get("goal") or raw.get("content") or ""))
+        if raw.get("notes"):
+            out.append(ui.info(Div(Strong("Notes: "), _md(raw.get("notes")))))
+        created_raw = raw.get("created_at", "")
+        updated_raw = raw.get("updated_at", "")
+        if created_raw:
+            out.append(ui.caption(f"Created: {_ts_short(created_raw)}"))
+        if updated_raw and updated_raw != created_raw:
+            out.append(ui.caption(f"Updated: {_ts_short(updated_raw)}"))
+    elif cat == "inbox":
+        out.append(Div(badge, cls="gl-tags"))
+        out.append(_md(raw.get("content") or ""))
+        if raw.get("timestamp"):
+            out.append(ui.caption(f"Queued: {_ts_short(raw.get('timestamp'))}"))
+        if raw.get("priority") is not None:
+            out.append(ui.caption(f"Priority: {raw.get('priority')}"))
+    elif cat == "reminder":
+        out.append(Div(badge, cls="gl-tags"))
+        out.append(_md(raw["content"]))
+        if raw["ts"]:
+            out.append(ui.caption(f"Fired: {_ts_short(raw['ts'])}"))
+        out.append(ui.caption(f"Task ID: {raw['task_id']}"))
+    elif cat == "outbox":
+        subject = raw.get("subject", "")
+        content = raw.get("content") or ""
+        if raw.get("type") == "needs_human":
+            out.append(
+                ui.warning(Div(Strong(subject or "Action required"), _md(content)))
+            )
+        else:
+            out.append(Div(badge, cls="gl-tags"))
+            if subject:
+                out.append(Strong(subject))
+            out.append(_md(content))
+        if raw.get("timestamp"):
+            out.append(ui.caption(f"Sent: {_ts_short(raw.get('timestamp'))}"))
+    return out
+
+
+def _row(item):
+    text = item["text"] if isinstance(item["text"], str) else str(item["text"])
+    preview = text[:80] + ("..." if len(text) > 80 else "")
+    attrs = {"open": True} if item["pinned"] else {}
+    row = Details(
+        Summary(
+            Span(("🔴 " if item["pinned"] else "") + item["icon"]),
+            ui.pill(item["badge_text"], item["tone"]),
+            Span(preview or "—", cls="gl-text", title=text[:300]),
+            Span(_time_ago(item["ts"]), cls="gl-age"),
+        ),
+        Div(*_detail(item), cls="gl-detail"),
+        cls=f"gl-item {'pinned' if item['pinned'] else ''}".strip(),
+        **attrs,
+    )
+    if item["cat"] != "reminder":
+        return row
+    task_id = item["raw"]["task_id"]
+    return Div(
+        row,
+        ui.btn(
+            "Done",
+            cls="sm",
+            hx_post="glance/reminder/done",
+            hx_vals=json.dumps({"task_id": task_id}),
+            hx_target="#glance-root",
+            hx_swap="outerHTML",
+            hx_confirm=f"Clear reminder {task_id}? Its scheduled task is deleted.",
+        ),
+        cls="gl-reminder",
+    )
+
+
+def _upcoming_tasks(tasks):
+    """Up to 5 upcoming scheduled tasks sorted by next trigger time."""
     now = datetime.now(timezone.utc)
     upcoming = []
     for t in tasks:
@@ -208,95 +383,119 @@ def _render_upcoming_tasks():
             continue
         nxt_dt, nxt_str = _next_trigger(t, now)
         upcoming.append((nxt_dt, nxt_str, t))
-
-    # Sort: tasks with a concrete next_dt first (by time), then cron (no dt) last
+    # Tasks with a concrete next_dt first (by time), then cron (no dt) last
     upcoming.sort(key=lambda x: (x[0] is None, x[0] or now))
-    upcoming = upcoming[:5]
-
+    upcoming = upcoming[:MAX_UPCOMING]
     if not upcoming:
-        return
-
-    st.markdown(
-        f"**Upcoming Tasks** &nbsp; ⏱ {len(upcoming)}",
-        unsafe_allow_html=True,
-    )
-    rows_html = []
+        return ui.empty("No upcoming scheduled tasks.", icon="⏱")
+    rows = []
     for _nxt_dt, nxt_str, t in upcoming:
-        tid = _html.escape(str(t.get("id", "?")))
-        content = _html.escape((t.get("content") or "")[:60])
-        ttype = _html.escape(str(t.get("schedule_type", "?")))
-        time_color = "#F44336" if "overdue" in nxt_str or "due now" in nxt_str else "#888"
-        rows_html.append(
-            f'<tr>'
-            f'<td style="padding:2px 6px;font-size:12px"><code>{tid}</code></td>'
-            f'<td style="padding:2px 6px;font-size:11px;color:#aaa">{content}</td>'
-            f'<td style="padding:2px 6px;font-size:11px;color:#888">{ttype}</td>'
-            f'<td style="padding:2px 6px;font-size:11px;color:{time_color};text-align:right;white-space:nowrap">{_html.escape(nxt_str)}</td>'
-            f'</tr>'
+        due = "overdue" in nxt_str or "due now" in nxt_str
+        rows.append(
+            [
+                Code(str(t.get("id", "?"))),
+                Span((t.get("content") or "")[:60], cls="muted small"),
+                Span(str(t.get("schedule_type", "?")), cls="faint small"),
+                Span(nxt_str, cls=f"nowrap small {'gl-due' if due else 'faint'}"),
+            ]
         )
-    st.markdown(
-        f'<table style="width:100%;border-collapse:collapse;margin-bottom:4px">'
-        f'<thead><tr style="border-bottom:1px solid #333">'
-        f'<th style="padding:2px 6px;font-size:10px;color:#666;text-align:left">ID</th>'
-        f'<th style="padding:2px 6px;font-size:10px;color:#666;text-align:left">Content</th>'
-        f'<th style="padding:2px 6px;font-size:10px;color:#666;text-align:left">Schedule</th>'
-        f'<th style="padding:2px 6px;font-size:10px;color:#666;text-align:right">Next</th>'
-        f'</tr></thead>'
-        f'<tbody>{"".join(rows_html)}</tbody>'
-        f'</table>',
-        unsafe_allow_html=True,
+    return Div(
+        Div(Strong("Upcoming Tasks"), f"  ⏱ {len(upcoming)}", cls="mb-1"),
+        ui.mini_table(
+            ["ID", "Content", "Schedule", "Next"], rows, align=["l", "l", "l", "r"]
+        ),
     )
 
 
-def render():
+def _body(filter_cat: str, goals, inbox, outbox, reminders, tasks):
+    if filter_cat == "Upcoming":
+        return _upcoming_tasks(tasks)
+    items = _build_items(goals, inbox, outbox, reminders, filter_cat)
+    if not items:
+        return ui.caption("Nothing to show.")
+    overflow = len(items) - MAX_ITEMS
+    return Div(
+        *[_row(it) for it in items[:MAX_ITEMS]],
+        (
+            ui.caption(
+                f"... and {overflow} more — see Command Center for full details",
+                cls="ui-caption gl-more",
+            )
+            if overflow > 0
+            else ""
+        ),
+        cls="gl-list",
+        style=f"max-height:{CONTAINER_HEIGHT}px",
+    )
+
+
+def _pane(filter_cat: str):
+    """Header counts, filter bar and rows — everything that depends on data."""
     goals = load_goals() or []
     inbox = load_inbox() or []
     outbox = load_outbox() or []
-
+    tasks = load_scheduled_tasks() or []
+    reminders = _collect_reminder_rows(tasks, inbox, load_inbox_history() or [])
     active_goals = [g for g in goals if g.get("status") in ("in_progress", "pending")]
     needs_human = [o for o in outbox if o.get("type") == "needs_human"]
-
-    # ── Header row: title + counts | filter ──
-    col_title, col_filter = st.columns([2, 3])
-    with col_title:
-        parts = [f"**Quick Glance** &nbsp; 🎯 {len(active_goals)} &nbsp; 📥 {len(inbox)} &nbsp; 📤 {len(outbox)}"]
-        if needs_human:
-            parts.append(f"&nbsp; 🔔 {len(needs_human)}")
-        st.markdown("".join(parts), unsafe_allow_html=True)
-    with col_filter:
-        filter_cat = st.segmented_control(
-            "Filter",
-            ["All", "Goals", "Inbox", "Outbox", "Upcoming"],
-            default="All",
-            key="glance_filter",
-            label_visibility="collapsed",
+    counts = [
+        Span(f"🎯 {len(active_goals)}", title="Active goals"),
+        Span(f"📥 {len(inbox)}", title="Inbox"),
+        Span(f"📤 {len(outbox)}", title="Outbox"),
+        Span(f"⏰ {len(reminders)}", title="Fired reminders"),
+    ]
+    if needs_human:
+        counts.append(
+            Span(f"🔔 {len(needs_human)}", title="Needs human", cls="alert-count")
         )
-        if filter_cat is None:
-            filter_cat = "All"
+    return Div(
+        Div(
+            Div("Quick Glance", cls="section-title"),
+            Div(*counts, cls="gl-counts"),
+            cls="gl-head",
+        ),
+        _filter_bar(filter_cat),
+        _body(filter_cat, goals, inbox, outbox, reminders, tasks),
+    )
 
-    if filter_cat == "Upcoming":
-        _render_upcoming_tasks()
-        return
 
-    items = _build_items(goals, inbox, outbox, filter_cat)
+def render(req, sess):
+    filter_cat = _filter(sess)
+    return Div(
+        _CSS,
+        ui.guard("Quick Glance", filter_cat, _pane, filter_cat),
+        id="glance-root",
+        hx_get="glance",
+        hx_trigger=(
+            "every 60s [!this.matches(':hover') && !this.matches(':focus-within')"
+            " && !this.querySelector('details.gl-item:not(.pinned)[open]')]"
+        ),
+        hx_swap="outerHTML",
+    )
 
-    if not items:
-        st.caption("Nothing to show.")
-        return
 
-    # ── Render clickable rows inside fixed-height scrollable container ──
-    display_items = items[:MAX_ITEMS]
-    overflow = len(items) - MAX_ITEMS
+def register(rt):
+    @rt("/glance")
+    def get_glance(req, sess, filter: str = ""):
+        if filter in FILTERS:
+            ui.state(sess)["glance_filter"] = filter
+        return render(req, sess)
 
-    with st.container(height=CONTAINER_HEIGHT, border=True):
-        for item in display_items:
-            preview = item["text"][:80] + ("..." if len(item["text"]) > 80 else "")
-            time_str = _time_ago(item["ts"])
-            pin_marker = "🔴 " if item["pinned"] else ""
-            label = f"{pin_marker}{item['icon']} {item['badge_text']}  ·  {preview}  ·  {time_str}"
-
-            with st.expander(label, expanded=item["pinned"]):
-                _render_detail(item)
-
-        if overflow > 0:
-            st.caption(f"... and {overflow} more — see Command Center for full details")
+    @rt("/glance/reminder/done", methods=["post"])
+    def post_reminder_done(req, sess, task_id: str = ""):
+        # Only reminders may be cleared here; other schedules live in Command Center.
+        is_reminder = any(
+            t.get("id") == task_id and t.get("source") == "reminder"
+            for t in load_scheduled_tasks() or []
+        )
+        result = (
+            delete_scheduled_task(task_id)
+            if is_reminder
+            else {"ok": False, "error": f"Reminder '{task_id}' not found"}
+        )
+        if result.get("ok"):
+            ui.toast(sess, f"Reminder cleared: {task_id}", "success")
+        else:
+            err = result.get("error", "unknown error")
+            ui.toast(sess, f"Failed to clear reminder: {err}", "error")
+        return render(req, sess)

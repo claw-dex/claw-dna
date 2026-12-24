@@ -1,21 +1,47 @@
 [project]
 name = "agent"
 version = "1.0.0"
-description = "claw-dex/claw-dna - v1/base - Python dependencies"
+description = "Claw DNA - Python dependencies"
 requires-python = ">=3.11"
 # ── Dependencies ─────────────────────────────────────────────
 # The agent can add packages here and run `uv sync` to install.
-# Streamlit serves the portal with built-in hot-reload (runOnSave=true).
+# The portal is a FastHTML (Starlette/HTMX) app served by uvicorn with
+# --reload (hot-reload on .py changes). Charts use self-hosted ApexCharts.
 dependencies = [
-    "streamlit",
-    "streamlit-autorefresh",
-    "hydralit-components",
-    "numpy<2.0",
-    "plotly",
+    "python-fasthtml>=0.15.3",
+    "uvicorn[standard]",
+    "markdown-it-py>=4.0.0",
+    "linkify-it-py>=2.0.0",  # markdown autolinks in app/ui.py
     "claude-agent-sdk",
     "pykeepass",
     "psutil",
+    "requests",  # bridge services import it directly
+    "duckdb>=1.1",
+    "lancedb>=0.36",
+    "fastembed>=0.8",
+    "bm25s==0.3.8",
+    "slack-bolt",
 ]
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
 [tool.uv]
-environments = ["sys_platform == 'linux'"]
+# Resolve only for the container runtime: Linux, Python 3.11.
+environments = ["sys_platform == 'linux' and python_full_version < '3.12'"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-mock>=3.12",
+    "slack-bolt",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+pythonpath = ["services", "scripts", "."]
+addopts = "-ra"
