@@ -27,6 +27,7 @@ Management:
   uv run python scripts/service_manager.py list                     # list all services
 """
 
+import io
 import json
 import signal
 import sys
@@ -34,7 +35,7 @@ import time
 import logging
 import threading
 from datetime import datetime, timezone
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -50,6 +51,29 @@ HEARTBEAT_FILE = HEARTBEAT_DIR / "webhook_receiver.heartbeat"
 # --- Config ---
 WEBHOOK_PORT = 8082
 MAX_BODY_SIZE = 1_048_576  # 1 MB
+REQUEST_TIMEOUT = 15  # seconds a client may stall before it is dropped
+INBOX_PART_MAX = 4096  # longest query, header list or body kept in the inbox
+
+# Headers that carry credentials: never logged, never put in the inbox.
+SENSITIVE_HEADERS = {
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "x-webhook-secret",
+    "x-hub-signature",
+    "x-hub-signature-256",
+    "x-auth-token",
+}
+# Headers left out of the inbox: added by Caddy, or of no use to the agent.
+_PROXY_HEADERS = {
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "host",
+}
 
 # --- Logging ---
 log = logging.getLogger("webhook_receiver")
@@ -82,6 +106,9 @@ def _setup_logging():
 # Add new handlers as a one-line import + append.
 
 HANDLERS: list = []
+# Requests run in threads, but sub-handlers run one at a time so they may keep
+# plain in-memory state.
+_HANDLER_LOCK = threading.Lock()
 
 
 def _find_handler(path: str):
@@ -111,7 +138,31 @@ def _write_heartbeat():
 # ---------------------------------------------------------------------------
 
 
+def _clip(text: str) -> str:
+    """Shorten *text* for the inbox; the log keeps the full payload."""
+    if len(text) <= INBOX_PART_MAX:
+        return text
+    return (
+        text[:INBOX_PART_MAX] + f"\n[truncated {len(text) - INBOX_PART_MAX} bytes"
+        " — full payload in webhook_receiver.log]"
+    )
+
+
 class WebhookHandler(BaseHTTPRequestHandler):
+    timeout = REQUEST_TIMEOUT
+
+    def _drop_stalled_client(self):
+        """Answer a client that stopped sending its body, then hang up.
+
+        Not a service error: reporting it would let anyone trigger self-heal.
+        """
+        log.warning(f"{self.command} from {self.client_address[0]} timed out")
+        self.close_connection = True
+        try:
+            self._send_json(408, {"status": "timeout"})
+        except OSError:
+            pass
+
     def log_message(self, format, *args):
         log.debug(f"HTTP: {format % args}")
 
@@ -123,6 +174,14 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":  # HEAD must not include a body (RFC 9110 §9.3.2)
             self.wfile.write(body)
+
+    def _read_body(self) -> bytes:
+        """The request body, up to MAX_BODY_SIZE."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (ValueError, TypeError):
+            length = 0
+        return self.rfile.read(min(length, MAX_BODY_SIZE)) if length > 0 else b""
 
     def _dispatch_to_subhandler(self) -> bool:
         """If a registered sub-handler owns this path, let it handle the request.
@@ -137,7 +196,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if handler is None:
             return False
         try:
-            handler.handle(self)
+            # Read the body first: a stalled client must not hold the lock.
+            self.rfile = io.BytesIO(self._read_body())
+            with _HANDLER_LOCK:
+                handler.handle(self)
+        except TimeoutError:
+            self._drop_stalled_client()
         except Exception as e:
             log.error(
                 f"Sub-handler {type(handler).__name__} failed on "
@@ -178,9 +242,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 content_length = int(self.headers.get("Content-Length") or 0)
             except (ValueError, TypeError):
                 content_length = 0
-            body_raw = b""
-            if content_length > 0:
-                body_raw = self.rfile.read(min(content_length, MAX_BODY_SIZE))
+            body_raw = self._read_body()
 
             # Attempt JSON parse, fall back to text
             body_text = body_raw.decode("utf-8", errors="replace") if body_raw else ""
@@ -199,7 +261,10 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 "method": self.command,
                 "path": parsed.path,
                 "query": parse_qs(parsed.query),
-                "headers": dict(self.headers),
+                "headers": {
+                    k: "[redacted]" if k.lower() in SENSITIVE_HEADERS else v
+                    for k, v in self.headers.items()
+                },
                 "body": body_parsed if body_parsed is not None else body_text,
                 "body_type": "json" if body_parsed is not None else "text",
                 "content_length": content_length,
@@ -212,47 +277,18 @@ class WebhookHandler(BaseHTTPRequestHandler):
             # Sanitize payload into human-readable content string for inbox
             query_str = f"?{parsed.query}" if parsed.query else ""
 
-            # Strip headers that are injected by the infrastructure (Caddy proxy)
-            # or that carry sensitive credentials — these are irrelevant/unsafe in inbox
-            _SKIP_HEADERS = {
-                # Caddy-injected
-                "via",
-                "x-forwarded-for",
-                "x-forwarded-proto",
-                "x-forwarded-host",
-                "x-real-ip",
-                # Infrastructure noise
-                "host",
-                # Sensitive credentials
-                "authorization",
-                "cookie",
-                "x-api-key",
-                "x-webhook-secret",
-                "x-hub-signature",
-                "x-hub-signature-256",
-                "x-auth-token",
-            }
             header_pairs = ", ".join(
                 f"{k}: {v}"
                 for k, v in self.headers.items()
-                if k.lower() not in _SKIP_HEADERS
+                if k.lower() not in SENSITIVE_HEADERS | _PROXY_HEADERS
             )
 
             body_str = json.dumps(body_parsed) if body_parsed is not None else body_text
-            _INBOX_BODY_MAX = (
-                4096  # 4 KB — full payload already in webhook_receiver.log
-            )
-            if len(body_str) > _INBOX_BODY_MAX:
-                body_str = (
-                    body_str[:_INBOX_BODY_MAX]
-                    + f"\n[truncated {len(body_str) - _INBOX_BODY_MAX} bytes — full payload in webhook_receiver.log]"
-                )
-
-            content_parts = [f"{self.command} {parsed.path}{query_str}"]
+            content_parts = [_clip(f"{self.command} {parsed.path}{query_str}")]
             if header_pairs:
-                content_parts.append(f"Headers: {header_pairs}")
+                content_parts.append(f"Headers: {_clip(header_pairs)}")
             if body_str:
-                content_parts.append(f"Body: {body_str}")
+                content_parts.append(f"Body: {_clip(body_str)}")
             content_parts.append(f"From: {self.client_address[0]}")
             content = "\n".join(content_parts)
 
@@ -285,6 +321,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(500, {"status": "error", "detail": "failed to persist"})
 
+        except TimeoutError:
+            self._drop_stalled_client()
         except Exception as e:
             log.error(f"Error handling {self.command} {self.path}: {e}", exc_info=True)
             surface_error("webhook_receiver", e, context=f"{self.command} {self.path}")
@@ -326,7 +364,7 @@ def main():
             log.error(f"Sub-handler {name} start() failed: {e}", exc_info=True)
 
     # Start HTTP server in a thread
-    server = HTTPServer(("0.0.0.0", WEBHOOK_PORT), WebhookHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", WEBHOOK_PORT), WebhookHandler)
     serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
     serve_thread.start()
     log.info(f"HTTP server started on port {WEBHOOK_PORT}")

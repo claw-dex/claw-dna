@@ -282,3 +282,69 @@ def test_handle_read_request_returns_200_without_recording(
     h._handle_read_request()
     assert h._sent["code"] == 200
     assert called["write"] == 0
+
+
+def test_audit_log_redacts_credentials(
+    monkeypatch, patch_webhook_receiver_paths, caplog
+):
+    wr = patch_webhook_receiver_paths
+    _swap_handlers(monkeypatch, wr, [])
+    monkeypatch.setattr(wr, "write_to_inbox", lambda items, **kw: True)
+    req = _make_handler(
+        wr, body=b"{}", headers={"Authorization": "Bearer s3cret", "X-Event": "push"}
+    )
+    with caplog.at_level("INFO"):
+        req._handle_write_request()
+    assert "s3cret" not in caplog.text
+    assert "[redacted]" in caplog.text and "push" in caplog.text
+
+
+def test_inbox_content_is_bounded(monkeypatch, patch_webhook_receiver_paths):
+    wr = patch_webhook_receiver_paths
+    _swap_handlers(monkeypatch, wr, [])
+    items = []
+    monkeypatch.setattr(wr, "write_to_inbox", lambda i, **kw: items.extend(i) or True)
+    big = "x" * 60_000
+    _make_handler(
+        wr, path=f"/a?q={big}", body=big.encode(), headers={"X-Big": big}
+    )._handle_write_request()
+    assert len(items[0]["content"]) < 13_000
+
+
+def test_stalled_client_does_not_block_others(
+    monkeypatch, patch_webhook_receiver_paths
+):
+    import http.client
+    import socket
+    import threading
+
+    wr = patch_webhook_receiver_paths
+    errors = []
+    stub = _Stub("/sub")
+    stub.handle = lambda req: req._send_json(200, {"body": req.rfile.read().decode()})
+    _swap_handlers(monkeypatch, wr, [stub])
+    monkeypatch.setattr(wr, "write_to_inbox", lambda items, **kw: True)
+    monkeypatch.setattr(wr, "surface_error", lambda *a, **kw: errors.append(a))
+    monkeypatch.setattr(wr.WebhookHandler, "timeout", 1)
+    server = wr.ThreadingHTTPServer(("127.0.0.1", 0), wr.WebhookHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        stalled = []
+        for path in ("/plain", "/sub"):
+            s = socket.create_connection(server.server_address, timeout=5)
+            s.sendall(f"POST {path} HTTP/1.1\r\nContent-Length: 9\r\n\r\n".encode())
+            stalled.append(s)
+        for path in ("/other", "/sub"):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=0.8)
+            conn.request("POST", path, body=b"hi")
+            resp = conn.getresponse()
+            assert resp.status == 200
+            body = json.loads(resp.read())
+        assert body == {"body": "hi"}
+        for s in stalled:
+            assert b" 408 " in s.recv(200)
+            s.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert errors == []  # must not trigger a self-heal cycle

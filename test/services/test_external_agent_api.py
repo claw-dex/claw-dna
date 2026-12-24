@@ -539,7 +539,7 @@ def api(patch_eaa_paths):
             _ext("planner", "planner-secret", type="internal"),
         ],
     )
-    server = eaa.HTTPServer(("127.0.0.1", 0), eaa._Handler)
+    server = eaa.ThreadingHTTPServer(("127.0.0.1", 0), eaa._Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
@@ -627,3 +627,49 @@ def test_api_update_never_returns_or_changes_secret_hash(api):
 
 def test_api_health_needs_no_credentials(api):
     assert api("GET", "/health") == (200, {"status": "ok"})
+
+
+def test_append_outbox_makes_ids_text(patch_eaa_paths):
+    base = {"type": "info", "subject": "s", "content": "c"}
+    patch_eaa_paths._append_outbox("x", [{**base, "id": 7}, {**base, "id": {"a": 1}}])
+    first, second = json.loads(patch_eaa_paths._agent_outbox("x").read_text())
+    assert first["id"] == "7"
+    assert isinstance(second["id"], str) and second["id"]
+
+
+def test_sweep_survives_bad_ids_and_bad_agents(patch_eaa_paths, monkeypatch):
+    eaa = patch_eaa_paths
+    monkeypatch.setattr(eaa, "surface_error", lambda *a, **kw: None)
+    now = datetime.now(timezone.utc).isoformat()
+    _seed_agents(
+        eaa,
+        [
+            {"name": n, "type": "external", "status": "online", "last_ping_at": now}
+            for n in ("a", "broken", "c")
+        ],
+    )
+    # An entry stored before ids were checked.
+    for name, bad_id in (("a", {"x": 1}), ("c", 5)):
+        path = eaa._agent_outbox(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                [{"id": bad_id, "type": "info", "subject": name, "content": "hi"}]
+            )
+        )
+    real = eaa._archive_old_read_inbox
+
+    def _archive(name, *, now):
+        if name == "broken":
+            raise RuntimeError("bad data")
+        return real(name, now=now)
+
+    monkeypatch.setattr(eaa, "_archive_old_read_inbox", _archive)
+    forwarded = []
+    monkeypatch.setattr(
+        eaa, "write_to_inbox", lambda items, **kw: forwarded.extend(items) or True
+    )
+    eaa._sweep_once()
+    eaa._sweep_once()
+    assert [f["from"]["handle"] for f in forwarded] == ["a", "c"]
+    assert json.loads(eaa._agent_outbox("a").read_text()) == []

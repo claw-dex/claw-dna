@@ -94,7 +94,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -508,6 +508,15 @@ def _save_upload(agent_name: str, filename: str, body: bytes) -> Path:
     return target
 
 
+def _clean_id(raw) -> str:
+    """A usable message id: text kept, integers as text, anything else replaced."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return str(uuid.uuid4())
+
+
 def _append_outbox(name: str, payload) -> int:
     """Append one or more messages to the agent's outbox. Returns count appended.
 
@@ -556,7 +565,7 @@ def _append_outbox(name: str, payload) -> int:
             reply_to_id = reply_to_id.strip()
 
         entry = {
-            "id": item.get("id") or str(uuid.uuid4()),
+            "id": _clean_id(item.get("id")),
             "type": t,
             "subject": subject,
             "content": content,
@@ -684,113 +693,128 @@ def _sweep_once() -> None:
         if not name:
             continue
 
-        # Inbox archive runs for every registered external agent, even
-        # deactivated ones — keeping their inbox.json from growing unbounded
-        # is hygiene, not delivery, so it shouldn't depend on status.
-        archived = _archive_old_read_inbox(name, now=now)
-        if archived:
-            log.info(
-                f"Archived {archived} read inbox entry(s) for agent={name} "
-                f"to inbox_history.json"
-            )
-
-        # Outbox forwarding only runs for active agents.
-        if a.get("status") == "deactivated":
-            continue
-        outbox = _agent_outbox(name)
-        if not outbox.exists():
-            continue
-
-        # Step 1: peek — read under the outbox lock without mutating.
-        peeked: list[dict] = []
-
-        def _peek(items):
-            if isinstance(items, list):
-                peeked.extend(it for it in items if isinstance(it, dict))
-            return items
-
-        if not locked_json_rw(_peek, json_file=outbox, default=[]):
-            continue
-        fresh = [d for d in peeked if d.get("id")]
-        if not fresh:
-            continue
-
-        # Step 2: forward to main inbox.
-        forwarded_at = _now_iso()
-        inbox_items = []
-        for entry in fresh:
-            subject = (entry.get("subject") or "").strip()
-            body = (entry.get("content") or "").strip()
-            content_parts = [f"[from external agent {name}]"]
-            if subject:
-                content_parts.append(subject)
-            if body:
-                content_parts.append("")
-                content_parts.append(body)
-            ext_type = entry.get("type") or "info"
-            forwarded = {
-                # Prefix the external agent's type with "agent_" so the main
-                # agent's inbox triage can distinguish forwarded entries
-                # from the base inbox types (goal/message/event) at a glance.
-                "type": f"agent_{ext_type}",
-                "content": "\n".join(content_parts),
-                "received_at": forwarded_at,
-                # Structured identity: the external agent is the sender
-                # (source); transport="polling_script" — the sweeper polls the
-                # agent's outbox and forwards it into the main inbox.
-                "from": make_from(
-                    "external_agent", transport="polling_script", handle=name
-                ),
-                "reply_to": f"messages/external/{name}/inbox.json",
-                "priority": _FORWARD_PRIORITY.get(ext_type, _FORWARD_PRIORITY_DEFAULT),
-            }
-            # Preserve the original delegated-inbox message id so the main
-            # agent can correlate this reply to a goal's `delegated_message_id`.
-            if isinstance(entry.get("reply_to_id"), str) and entry["reply_to_id"]:
-                forwarded["reply_to_id"] = entry["reply_to_id"]
-            inbox_items.append(forwarded)
-        if not write_to_inbox(inbox_items, dedup=False):
-            log.warning(
-                f"write_to_inbox failed for agent={name}; leaving outbox intact for retry"
-            )
-            continue
-
-        # Mirror needs_human entries into the main outbox so the existing
-        # human-notification channels (Telegram / Slack / etc.) pick them
-        # up. Best-effort: if the outbox write fails, the message is still
-        # in the main inbox and will be re-tried by the agent on next cycle.
-        needs_human_items = [
-            {
-                "type": "needs_human",
-                "subject": entry.get("subject", ""),
-                "content": (f"[from external agent {name}] {entry.get('content', '')}"),
-                "timestamp": entry.get("timestamp") or forwarded_at,
-            }
-            for entry in fresh
-            if entry.get("type") == "needs_human"
-        ]
-        if needs_human_items and not write_to_outbox(needs_human_items):
-            log.warning(
-                f"write_to_outbox failed for {len(needs_human_items)} needs_human "
-                f"item(s) from agent={name}; main inbox already has them"
-            )
-            surface_error(
-                "external_agent_api",
-                "write_to_outbox failed for needs_human mirror",
-                context=f"agent={name}",
-            )
-
-        forwarded_ids = {d["id"] for d in fresh}
-        # Step 3: clear forwarded entries from the outbox (preserves any items
-        # appended between peek and now).
-        _clear_outbox_ids(outbox, forwarded_ids)
-        # Step 4: archive the forwarded entries to the per-agent history file.
-        archive_entries = [{**d, "forwarded_at": forwarded_at} for d in fresh]
+        # One agent's bad data must not stop the agents after it.
         try:
-            append_to_history(archive_entries, _agent_outbox_history(name))
-        except Exception as e:  # best-effort; do not retry the forward
-            log.warning(f"Failed to archive outbox history for {name}: {e}")
-        log.info(f"Forwarded {len(fresh)} message(s) from agent={name} into main inbox")
+            _sweep_agent(a, name, now=now)
+        except Exception as e:
+            log.error(f"Sweep failed for agent={name}: {e}", exc_info=True)
+            surface_error("external_agent_api", e, context=f"sweep agent={name}")
+
+
+def _sweep_agent(a: dict, name: str, *, now: datetime) -> None:
+    """Archive one agent's read inbox entries and forward its outbox."""
+    # Inbox archive runs for every registered external agent, even
+    # deactivated ones — keeping their inbox.json from growing unbounded
+    # is hygiene, not delivery, so it shouldn't depend on status.
+    archived = _archive_old_read_inbox(name, now=now)
+    if archived:
+        log.info(
+            f"Archived {archived} read inbox entry(s) for agent={name} "
+            f"to inbox_history.json"
+        )
+
+    # Outbox forwarding only runs for active agents.
+    if a.get("status") == "deactivated":
+        return
+    outbox = _agent_outbox(name)
+    if not outbox.exists():
+        return
+
+    # Step 1: peek — read under the outbox lock without mutating.
+    peeked: list[dict] = []
+
+    def _peek(items):
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    # Entries stored before ids were checked may hold any type.
+                    if it.get("id") and not isinstance(it["id"], str):
+                        it["id"] = _clean_id(it["id"])
+                    peeked.append(it)
+        return items
+
+    if not locked_json_rw(_peek, json_file=outbox, default=[]):
+        return
+    fresh = [d for d in peeked if d.get("id")]
+    if not fresh:
+        return
+
+    # Step 2: forward to main inbox.
+    forwarded_at = _now_iso()
+    inbox_items = []
+    for entry in fresh:
+        subject = (entry.get("subject") or "").strip()
+        body = (entry.get("content") or "").strip()
+        content_parts = [f"[from external agent {name}]"]
+        if subject:
+            content_parts.append(subject)
+        if body:
+            content_parts.append("")
+            content_parts.append(body)
+        ext_type = entry.get("type") or "info"
+        forwarded = {
+            # Prefix the external agent's type with "agent_" so the main
+            # agent's inbox triage can distinguish forwarded entries
+            # from the base inbox types (goal/message/event) at a glance.
+            "type": f"agent_{ext_type}",
+            "content": "\n".join(content_parts),
+            "received_at": forwarded_at,
+            # Structured identity: the external agent is the sender
+            # (source); transport="polling_script" — the sweeper polls the
+            # agent's outbox and forwards it into the main inbox.
+            "from": make_from(
+                "external_agent", transport="polling_script", handle=name
+            ),
+            "reply_to": f"messages/external/{name}/inbox.json",
+            "priority": _FORWARD_PRIORITY.get(ext_type, _FORWARD_PRIORITY_DEFAULT),
+        }
+        # Preserve the original delegated-inbox message id so the main
+        # agent can correlate this reply to a goal's `delegated_message_id`.
+        if isinstance(entry.get("reply_to_id"), str) and entry["reply_to_id"]:
+            forwarded["reply_to_id"] = entry["reply_to_id"]
+        inbox_items.append(forwarded)
+    if not write_to_inbox(inbox_items, dedup=False):
+        log.warning(
+            f"write_to_inbox failed for agent={name}; leaving outbox intact for retry"
+        )
+        return
+
+    # Mirror needs_human entries into the main outbox so the existing
+    # human-notification channels (Telegram / Slack / etc.) pick them
+    # up. Best-effort: if the outbox write fails, the message is still
+    # in the main inbox and will be re-tried by the agent on next cycle.
+    needs_human_items = [
+        {
+            "type": "needs_human",
+            "subject": entry.get("subject", ""),
+            "content": (f"[from external agent {name}] {entry.get('content', '')}"),
+            "timestamp": entry.get("timestamp") or forwarded_at,
+        }
+        for entry in fresh
+        if entry.get("type") == "needs_human"
+    ]
+    if needs_human_items and not write_to_outbox(needs_human_items):
+        log.warning(
+            f"write_to_outbox failed for {len(needs_human_items)} needs_human "
+            f"item(s) from agent={name}; main inbox already has them"
+        )
+        surface_error(
+            "external_agent_api",
+            "write_to_outbox failed for needs_human mirror",
+            context=f"agent={name}",
+        )
+
+    forwarded_ids = {d["id"] for d in fresh}
+    # Step 3: clear forwarded entries from the outbox (preserves any items
+    # appended between peek and now).
+    _clear_outbox_ids(outbox, forwarded_ids)
+    # Step 4: archive the forwarded entries to the per-agent history file.
+    archive_entries = [{**d, "forwarded_at": forwarded_at} for d in fresh]
+    try:
+        append_to_history(archive_entries, _agent_outbox_history(name))
+    except Exception as e:  # best-effort; do not retry the forward
+        log.warning(f"Failed to archive outbox history for {name}: {e}")
+    log.info(f"Forwarded {len(fresh)} message(s) from agent={name} into main inbox")
 
 
 def _clear_outbox_ids(outbox: Path, ids_to_remove: set) -> None:
@@ -831,6 +855,8 @@ def _sweeper_loop(stop_event: threading.Event) -> None:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    timeout = 15  # seconds a client may stall before it is dropped
+
     def log_message(self, format, *args):
         log.debug(f"HTTP: {format % args}")
 
@@ -1055,6 +1081,10 @@ class _Handler(BaseHTTPRequestHandler):
     def _safe_route(self):
         try:
             self._route()
+        except TimeoutError:
+            # Not a service error: the client stopped sending.
+            log.warning(f"{self.command} {self.path} timed out")
+            self.close_connection = True
         except Exception as e:
             log.error(f"Error handling {self.command} {self.path}: {e}", exc_info=True)
             surface_error(
@@ -1081,7 +1111,7 @@ def main():
     log.info("External Agent API starting up")
     log.info("=" * 60)
 
-    server = HTTPServer(("0.0.0.0", PORT), _Handler)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), _Handler)
     serve_thread = threading.Thread(
         target=server.serve_forever, name="external-api-http", daemon=True
     )
