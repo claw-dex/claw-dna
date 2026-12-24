@@ -351,9 +351,15 @@ def transform_inbox_entry(entry: dict) -> dict | None:
     produce identical records. The timestamp always comes from the entry —
     never datetime.now() — so rebuilds preserve original message times.
 
-    Returns None if the entry is unusable (non-dict or content too short).
+    Returns None if the entry is unusable (non-dict or content too short) or
+    came from a public webhook: recalled memories are shown to the agent as its
+    own knowledge, so an unknown sender must not be able to add any.
     """
     if not isinstance(entry, dict):
+        return None
+    sender = entry.get("from")
+    transport = sender.get("transport") if isinstance(sender, dict) else None
+    if "webhook" in (transport, entry.get("source")):
         return None
     content = str(entry.get("content") or "").strip()
     if len(content) < 5:
@@ -406,8 +412,10 @@ def transform_inbox_entry(entry: dict) -> dict | None:
     if cycle_int is not None:
         metadata["cycle"] = str(cycle_int)
 
+    # Recall shows only title and text, so the title must say who wrote it.
+    origin = " from external agent (untrusted)" if source == "external_agent" else ""
     return {
-        "title": f"Inbox {msg_type}: {content[:80]}",
+        "title": f"Inbox {msg_type}{origin}: {content[:80]}",
         "label": "inbox",
         "text": content,
         "tags": tags,

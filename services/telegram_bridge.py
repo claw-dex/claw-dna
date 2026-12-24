@@ -334,6 +334,8 @@ def ensure_owner_code(state: dict) -> None:
     }
     if write_to_outbox([message]):
         state["owner_code"] = code
+        # Already shown in the portal: do not also send it to the new owner.
+        state["sent_hashes"].append(dedup_key(message))
         save_state(state)
         log.info("Owner code written to the outbox (see the portal)")
 
@@ -2038,7 +2040,9 @@ def poll_updates(
                     )
 
             # ── PRIVATE CHAT — no owner yet: ask for the code from the portal ───────
-            elif not chat_ids and check_text != state.get("owner_code"):
+            elif not chat_ids and (
+                not check_text or check_text != state.get("owner_code")
+            ):
                 ensure_owner_code(state)
                 log.info(f"No owner yet: asked @{from_user} for the owner code")
                 tg(

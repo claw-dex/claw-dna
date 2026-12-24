@@ -240,3 +240,8 @@ document.addEventListener("htmx:beforeRequest", (ev) => {
   // charts that became visible via tabs/expanders re-measure their width
   document.addEventListener("click", (ev) => { if (ev.target.closest(".ui-tab-btn, summary")) setTimeout(() => window.dispatchEvent(new Event("resize")), 30); });
 })();
+
+/* Show why a request was refused; htmx itself ignores error responses. */
+document.addEventListener("htmx:responseError", (e) => {
+  if (e.detail.xhr.status === 403) alert(e.detail.xhr.responseText);
+});

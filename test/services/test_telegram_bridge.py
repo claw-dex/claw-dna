@@ -736,6 +736,18 @@ def test_first_stranger_does_not_become_owner(chat):
     assert chat.state["owner_code"] in chat.outbox[0]["content"]
 
 
+def test_owner_code_is_not_sent_to_the_new_owner(
+    chat, patch_telegram_paths, monkeypatch
+):
+    tb = patch_telegram_paths
+    tb.ensure_owner_code(chat.state)
+    sent = []
+    monkeypatch.setattr(tb, "_tg_send", lambda *a, **k: sent.append(a) or True)
+    monkeypatch.setattr("shared.read_outbox_locked", lambda: chat.outbox)
+    tb.send_outbox_messages("t", ["1"], chat.state, {})
+    assert sent == []
+
+
 def test_owner_connects_with_the_code_once(chat, patch_telegram_paths):
     patch_telegram_paths.ensure_owner_code(chat.state)
     code = chat.state["owner_code"]

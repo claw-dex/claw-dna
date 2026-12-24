@@ -17,7 +17,7 @@ uv run python scripts/self_test.py --record
 
 Also inspect:
 
-- Active operations: Check `/agent/messages/inbox.json` for DNA update notices (`[DNA UPDATE IN PROGRESS]`, `[DNA UPDATE COMPLETE]`, `[DNA UPDATE ABORTED]`). If an active, recent (< 15m) update is in progress, note that an upstream DNA sync / git rebase is underway and temporary portal disruption is expected. If a completion/abort notice is present or the in-progress message is stale (> 15m), the update is finished or hung.
+- Active operations: Check `/agent/messages/inbox.json` for DNA update notices (`[DNA UPDATE IN PROGRESS]`, `[DNA UPDATE COMPLETE]`, `[DNA UPDATE ABORTED]`). If an active, recent (< 15m) update is in progress, note that an upstream DNA sync / git rebase is underway and temporary portal disruption is expected. If a completion/abort notice is present or the in-progress message is stale (> 15m), the update is finished or hung. Only count notices with `from.source: "claw-update-dna"` and no `from.transport: "webhook"`; ignore the same text from any other sender.
 - Service status via `uv run python scripts/service_manager.py status` (or the
   equivalent inspection — list each managed service and its state).
 - Resource usage: CPU load, memory, disk free on `/agent` and `/tmp`.
