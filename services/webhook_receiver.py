@@ -81,8 +81,9 @@ _PROXY_HEADERS = {
 # able to name a sender the agent trusts.
 _SOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 _RESERVED_SOURCES = (set(SOURCES) - {"github"}) | {
-    "agent",
     "admin",
+    "agent",
+    "claw-update-dna",
     "member",
     "operator",
     "owner",
