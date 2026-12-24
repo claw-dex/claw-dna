@@ -221,12 +221,26 @@ def _is_pre_cycle_item(msg, cutoff_dt):
     return ra_dt <= cutoff_dt
 
 
+def _load_inbox_snapshot(cycle_number: int | None) -> list | None:
+    """Messages heartbeat.sh put in this cycle's prompt, or None if unknown."""
+    try:
+        data = json.loads((MEMORY / f".inbox_snapshot_{cycle_number}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
+
+
 def _archive_inbox(
     cycle_start_ts=None,
     ingest_buffer: list = None,
     cycle_number: int | None = None,
 ):
-    """Archive pre-cycle items in /agent/messages/inbox.json to inbox_history.json.
+    """Archive this cycle's items in /agent/messages/inbox.json to inbox_history.json.
+
+    When heartbeat.sh saved the messages it put in this cycle's prompt, exactly
+    those are archived, so a message the agent never saw stays in the inbox.
+    Without that snapshot (cycle not started by heartbeat.sh) the time rule
+    below applies.
 
     Items whose ``received_at`` is on or before ``cycle_start_ts`` are archived
     and ingested into long-term memory (best-effort). Items that arrived
@@ -270,11 +284,18 @@ def _archive_inbox(
                 if not isinstance(items, list) or not items:
                     return 0
 
-                to_archive = [m for m in items if _is_pre_cycle_item(m, cutoff_dt)]
+                shown = _load_inbox_snapshot(cycle_number)
+                kept = []
+                for m in items:
+                    if shown is None:
+                        archive = _is_pre_cycle_item(m, cutoff_dt)
+                    else:
+                        archive = m in shown
+                        if archive:
+                            shown.remove(m)
+                    (to_archive if archive else kept).append(m)
                 if not to_archive:
                     return 0
-
-                kept = [m for m in items if not _is_pre_cycle_item(m, cutoff_dt)]
 
                 # Stamp the closing cycle number onto each archived message so
                 # the value travels into both inbox_history.json and the

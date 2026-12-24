@@ -1,0 +1,126 @@
+"""Tests for heartbeat.sh: idle limit and inbox snapshot."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+HEARTBEAT = Path(__file__).resolve().parents[2] / "heartbeat.sh"
+
+pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+
+
+def _section(start: str, end: str) -> str:
+    text = HEARTBEAT.read_text()
+    i = text.index(start)
+    return text[i : text.index(end, i)]
+
+
+def _run(tmp_path, script: str) -> str:
+    result = subprocess.run(
+        ["bash", "-c", script.replace("/agent/", f"{tmp_path}/")],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _select(tmp_path, cycles, *, mode="evolve", current=20) -> str:
+    memory = tmp_path / "memory"
+    memory.mkdir(exist_ok=True)
+    (tmp_path / "messages").mkdir(exist_ok=True)
+    (tmp_path / "messages" / "inbox.json").write_text("[]")
+    (memory / "goal.json").write_text("[]")
+    (memory / "server_errors.json").write_text("[]")
+    (memory / "state.json").write_text(json.dumps({"cycle_number": current}))
+    (memory / "cycles.json").write_text(json.dumps(cycles))
+    functions = _section("select_prompt() {", "PROMPT_MODE=$(select_prompt)")
+    return _run(
+        tmp_path,
+        f"""set -uo pipefail
+curl() {{ echo ok; }}
+timeout() {{ :; }}
+IDLE_MODE={mode}
+MAX_CONSECUTIVE_IDLE=3
+{functions}
+select_prompt
+""",
+    )
+
+
+def _new(n, kind, category=None):
+    return {"cycle_number": n, "cycle_type": kind, "cycle_category": category}
+
+
+def _old(n, kind, category=None):
+    return {"cycle": n, "type": kind, "category": category}
+
+
+@pytest.mark.parametrize("make", [_new, _old])
+def test_idle_limit_stops_cycles(tmp_path, make):
+    assert _select(tmp_path, [make(n, "evolve") for n in (18, 19, 20)]) == "skip"
+
+
+def test_idle_limit_counts_mixed_records(tmp_path):
+    cycles = [_old(18, "evolve"), _new(19, "evolve"), _new(20, "evolve")]
+    assert _select(tmp_path, cycles) == "skip"
+
+
+def test_idle_continues_below_the_limit(tmp_path):
+    cycles = [_new(18, "goal"), _new(19, "evolve"), _new(20, "evolve")]
+    assert _select(tmp_path, cycles) == "evolve"
+
+
+def test_dream_limit_counts_both_dream_forms(tmp_path):
+    cycles = [
+        _old(18, "evolve", "prompt_evolution"),
+        _new(19, "evolve", "prompt_evolution"),
+        _new(20, "dream"),
+    ]
+    assert _select(tmp_path, cycles, mode="dream") == "skip"
+    cycles[1] = _new(19, "evolve", "reliability")
+    assert _select(tmp_path, cycles, mode="dream") == "dream"
+
+
+def test_skipped_cycle_removes_its_lock(tmp_path):
+    lock = tmp_path / "lock"
+    lock.write_text("{}")
+    block = _section('if [ "$PROMPT_MODE" = "skip" ]', "# ── System Prompt")
+    _run(
+        tmp_path,
+        "PROMPT_MODE=skip TIMESTAMP=t MAX_CONSECUTIVE_IDLE=3 IDLE_MODE=evolve\n"
+        f"CYCLE_LOCK='{lock}'\n{block}",
+    )
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize(
+    "inbox, mode, expected",
+    [
+        ('[{"id": "a"}]', "goal", [{"id": "a"}]),
+        ("not json", "goal", []),
+        (None, "goal", []),
+        ('[{"id": "a"}]', "evolve", None),
+    ],
+)
+def test_inbox_snapshot(tmp_path, inbox, mode, expected):
+    (tmp_path / "memory").mkdir()
+    (tmp_path / "messages").mkdir()
+    if inbox is not None:
+        (tmp_path / "messages" / "inbox.json").write_text(inbox)
+    stale = tmp_path / "memory" / ".inbox_snapshot_6.json"
+    stale.write_text("[]")
+    code = _section("INBOX_SNAPSHOT=", "# ── Task Prompt")
+    _run(tmp_path, f"set -uo pipefail\nCYCLE_NUM=7\n{code}\nsnapshot_inbox {mode}")
+    snapshot = tmp_path / "memory" / ".inbox_snapshot_7.json"
+    assert not stale.exists()
+    if expected is None:
+        assert not snapshot.exists()
+    else:
+        assert json.loads(snapshot.read_text()) == expected

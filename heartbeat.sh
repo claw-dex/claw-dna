@@ -249,15 +249,17 @@ select_prompt() {
     #    when idle). IDLE_MODE = "evolve" normally, "dream" when --agent-sleep.
     #    Dream cycles match either type=="dream" (current scheme) or the legacy
     #    combo type=="evolve" & category=="prompt_evolution" (pre-dream-type closes).
+    #    Records use cycle_type/cycle_number/cycle_category; old ones may still
+    #    use type/cycle/category.
     local idle_match_jq
     if [ "$IDLE_MODE" = "dream" ]; then
-        idle_match_jq='(.type == "dream") or (.type == "evolve" and .category == "prompt_evolution")'
+        idle_match_jq='(.cycle_type // .type) as $t | ($t == "dream") or ($t == "evolve" and (.cycle_category // .category) == "prompt_evolution")'
     else
-        idle_match_jq='.type == $m'
+        idle_match_jq='(.cycle_type // .type) == $m'
     fi
     local cycles_since_idle
     cycles_since_idle=$(jq --arg m "$IDLE_MODE" "
-        [.[] | select($idle_match_jq)] | last | .cycle // 0
+        [.[] | select($idle_match_jq)] | last | (.cycle_number // .cycle) // 0
     " /agent/memory/cycles.json 2>/dev/null || echo 0)
     local current_cycle
     current_cycle=$(jq -r '.cycle_number // 0' /agent/memory/state.json 2>/dev/null || echo 0)
@@ -287,6 +289,8 @@ echo "[$TIMESTAMP] Prompt mode: ${PROMPT_MODE}"
 # ── Skip mode: consecutive evolve limit reached ──────────────
 if [ "$PROMPT_MODE" = "skip" ]; then
     echo "[$TIMESTAMP] Last ${MAX_CONSECUTIVE_IDLE} cycles were all ${IDLE_MODE}. Skipping cycle."
+    # No agent was started, so leave no PID behind for the next heartbeat to kill.
+    rm -f "$CYCLE_LOCK"
     exit 0
 fi
 
@@ -323,6 +327,20 @@ Note: For internal operations (curl, health checks, Caddy admin API), continue u
 </public_url>
 PUBLIC
         fi
+    fi
+}
+
+# ── Inbox Snapshot ───────────────────────────────────────────
+# The goal prompt is built from this copy, and cycle_close.py archives exactly
+# these messages. Later arrivals stay in the inbox for the next heartbeat.
+INBOX_SNAPSHOT="/agent/memory/.inbox_snapshot_${CYCLE_NUM}.json"
+
+snapshot_inbox() {
+    rm -f /agent/memory/.inbox_snapshot_*.json
+    [ "$1" = "goal" ] || return 0
+    if ! { cp /agent/messages/inbox.json "$INBOX_SNAPSHOT" &&
+           jq -e 'type == "array"' "$INBOX_SNAPSHOT" >/dev/null; } 2>/dev/null; then
+        echo '[]' > "$INBOX_SNAPSHOT"
     fi
 }
 
@@ -429,12 +447,12 @@ CYCLE_RULES
         goal)
             echo "<your_inbox_messages>"
             echo "(sorted by priority, 1=highest)"
-            jq '[.[] | select(.type != "goal")] | sort_by(.priority // 3)' /agent/messages/inbox.json 2>/dev/null || echo '[]'
+            jq '[.[] | select(.type != "goal")] | sort_by(.priority // 3)' "$INBOX_SNAPSHOT" 2>/dev/null || echo '[]'
             echo "</your_inbox_messages>"
             echo ""
             echo "<new_goals_to_start>"
             echo "(sorted by priority, 1=highest)"
-            jq '[.[] | select(.type == "goal")] | sort_by(.priority // 3)' /agent/messages/inbox.json 2>/dev/null || echo '[]'
+            jq '[.[] | select(.type == "goal")] | sort_by(.priority // 3)' "$INBOX_SNAPSHOT" 2>/dev/null || echo '[]'
             echo "</new_goals_to_start>"
             echo ""
             echo "<previous_unfinished_goals>"
@@ -470,6 +488,7 @@ CYCLE_RULES
 }
 
 SYSTEM_PROMPT=$(build_system_prompt)
+snapshot_inbox "$PROMPT_MODE"
 TASK_PROMPT=$(build_task_prompt "$PROMPT_MODE")
 
 # ── Save prompts for debugging ─────────────────────────────

@@ -515,3 +515,42 @@ def test_flush_ltm_child_unlinks_buffer_on_flush_exception(monkeypatch, tmp_path
 
     assert rc == 1
     assert not buf.exists()
+
+
+# ── inbox snapshot from heartbeat.sh ───────────────────────────────────────
+
+
+def _setup_inbox(patched, items, snapshot=None, cycle=7):
+    (patched / "messages" / "inbox.json").write_text(json.dumps(items))
+    if snapshot is not None:
+        path = patched / "memory" / f".inbox_snapshot_{cycle}.json"
+        path.write_text(json.dumps(snapshot))
+
+
+def _ids(path):
+    return [m["id"] for m in json.loads(path.read_text())]
+
+
+def test_archive_inbox_keeps_messages_missing_from_the_prompt(patched):
+    seen = {"id": "seen", "received_at": "2026-04-01T00:00:00+00:00"}
+    unseen = {"id": "unseen", "received_at": "2026-04-01T00:00:05+00:00"}
+    _setup_inbox(patched, [seen, unseen], [seen])
+    # The cycle was registered only after "unseen" had arrived.
+    assert cc._archive_inbox("2026-04-01T00:00:10+00:00", cycle_number=7) == 1
+    assert _ids(cc.INBOX_FILE) == ["unseen"]
+    assert _ids(cc.INBOX_HISTORY_FILE) == ["seen"]
+
+
+def test_archive_inbox_archives_only_as_many_copies_as_shown(patched):
+    msg = {"id": "x", "received_at": "2026-04-01T00:00:00+00:00"}
+    _setup_inbox(patched, [msg, msg], [msg])
+    assert cc._archive_inbox(None, cycle_number=7) == 1
+    assert _ids(cc.INBOX_FILE) == ["x"]
+
+
+def test_archive_inbox_ignores_snapshot_of_another_cycle(patched):
+    old = {"id": "old", "received_at": "2026-04-01T00:00:00+00:00"}
+    new = {"id": "new", "received_at": "2026-04-01T00:00:20+00:00"}
+    _setup_inbox(patched, [old, new], [], cycle=6)
+    assert cc._archive_inbox("2026-04-01T00:00:10+00:00", cycle_number=7) == 1
+    assert _ids(cc.INBOX_FILE) == ["new"]
