@@ -1,5 +1,5 @@
 """
-claw-dex/claw-dna - v1/base - FastHTML Portal shell.
+claw-dex/claw-dna - v2/base - FastHTML Portal shell.
 
 Served via the /agent/server.py entry point:
     uv run uvicorn server:asgi --host 0.0.0.0 --port 8081 --reload --reload-dir /agent/app
