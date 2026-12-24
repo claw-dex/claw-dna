@@ -74,8 +74,8 @@ _ST_COLORS = {
 }
 # Colour markup  :green[text]  — applied to the RENDERED (escaped) HTML, text
 # nodes only, so it can never produce markup from user input.
-_COLOR_OPEN_RE = re.compile(
-    r":(red|green|blue|orange|violet|gray|grey|yellow|primary|rainbow)\["
+_COLOR_TOKEN_RE = re.compile(
+    r":(red|green|blue|orange|violet|gray|grey|yellow|primary|rainbow)\[|\[|\]"
 )
 # Material icon markup  :material/upload:  (stripped — plain text, safe before render)
 _MATERIAL_RE = re.compile(r":material/[a-z_]+:")
@@ -93,47 +93,41 @@ def _apply_color_markup(rendered: str) -> str:
     if "[" not in rendered:
         return rendered
     parts = _TAG_RE.split(rendered)  # odd indexes are tags
-    pairs: list[tuple[tuple[int, int, int, str], tuple[int, int]]] = []
-    pending = None  # (part_idx, start, end, colour)
-    for i in range(0, len(parts), 2):
-        seg = parts[i]
-        pos = 0
-        while True:
-            j = min(
-                (k for k in (seg.find("[", pos), seg.find("]", pos)) if k >= 0),
-                default=-1,
-            )
-            if j < 0:
-                break
-            if seg[j] == "[":
-                pending = None
-                m = None
-                colon = seg.rfind(":", 0, j)
-                if colon >= 0:
-                    m = _COLOR_OPEN_RE.match(seg, colon)
-                    if m and m.end() != j + 1:
-                        m = None
-                if m:
-                    pending = (i, m.start(), m.end(), m.group(1))
-            elif pending is not None:
-                pairs.append((pending, (i, j)))
-                pending = None
-            pos = j + 1
-    if not pairs:
-        return rendered
-    # Apply edits back-to-front per segment so indexes stay valid.
+    # Per text part: (start, end, replacement), in order.
     edits: dict[int, list[tuple[int, int, str]]] = {}
-    for (oi, os_, oe, colour), (ci, cj) in pairs:
-        edits.setdefault(oi, []).append(
-            (os_, oe, f'<span style="color:{_ST_COLORS[colour]}">')
-        )
-        edits.setdefault(ci, []).append((cj, cj + 1, "</span>"))
-    for i, lst in edits.items():
+    pending = None  # (part index, start, end, colour)
+    for i in range(0, len(parts), 2):
+        for m in _COLOR_TOKEN_RE.finditer(parts[i]):
+            if m.group() != "]":
+                # A plain "[" cancels an open colour, a new colour replaces it.
+                pending = (i, *m.span(), m.group(1)) if m.group(1) else None
+            elif pending is not None:
+                oi, start, end, colour = pending
+                span = f'<span style="color:{_ST_COLORS[colour]}">'
+                edits.setdefault(oi, []).append((start, end, span))
+                edits.setdefault(i, []).append((*m.span(), "</span>"))
+                pending = None
+    for i, part_edits in edits.items():
         seg = parts[i]
-        for a, b, rep in sorted(lst, reverse=True):
-            seg = seg[:a] + rep + seg[b:]
-        parts[i] = seg
+        out = []
+        pos = 0
+        for start, end, replacement in part_edits:
+            out += (seg[pos:start], replacement)
+            pos = end
+        parts[i] = "".join(out) + seg[pos:]
     return "".join(parts)
+
+
+# Longest message shown in full: rendering time grows with length, and
+# messages can come from outside.
+MAX_MESSAGE_CHARS = 20_000
+
+
+def clip(text: str) -> str:
+    """Shorten a message for display."""
+    if len(text) <= MAX_MESSAGE_CHARS:
+        return text
+    return text[:MAX_MESSAGE_CHARS] + "\n\n… (shortened, the full text is in the file)"
 
 
 def md_html(text: Any) -> str:

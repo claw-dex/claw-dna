@@ -47,3 +47,30 @@ def test_guard_logs_crash_and_renders_error_box(server_errors):
     assert errors[0]["tab"] == "Tab / Section"
     assert "kaboom" in errors[0]["error"]
     assert "Traceback" in errors[0]["traceback"]
+
+
+def test_color_markup_edge_cases():
+    red, green = ui._ST_COLORS["red"], ui._ST_COLORS["green"]
+    assert ui._apply_color_markup(":red[a [b] c]") == ":red[a [b] c]"
+    assert (
+        ui._apply_color_markup(":red[a :green[b]]")
+        == f':red[a <span style="color:{green}">b</span>]'
+    )
+    assert (
+        ui._apply_color_markup("x :red[a]:red[b] ]")
+        == f'x <span style="color:{red}">a</span><span style="color:{red}">b</span> ]'
+    )
+
+
+def test_color_markup_is_fast_on_hostile_input():
+    import time
+
+    start = time.perf_counter()
+    ui._apply_color_markup("[" * 1_000_000)
+    ui._apply_color_markup(":red[x]" * 140_000)
+    assert time.perf_counter() - start < 5
+
+
+def test_clip_shortens_long_messages():
+    assert ui.clip("short") == "short"
+    assert len(ui.clip("x" * 1_000_000)) < ui.MAX_MESSAGE_CHARS + 100

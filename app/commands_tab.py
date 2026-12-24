@@ -85,7 +85,7 @@ _MD_SAFE = MarkdownIt("gfm-like", {"html": False, "linkify": False})
 
 
 def _md(text) -> Div:
-    return Div(NotStr(_MD_SAFE.render(str(text or ""))), cls="md")
+    return Div(NotStr(_MD_SAFE.render(ui.clip(str(text or "")))), cls="md")
 
 
 def _as_text(v) -> str:

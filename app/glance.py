@@ -287,6 +287,10 @@ def _ts_short(v) -> str:
     return str(v or "")[:19].replace("T", " ")
 
 
+def _md(text):
+    return ui.md(ui.clip(str(text or "")))
+
+
 def _detail(item):
     """Full detail content of an expanded row."""
     raw = item["raw"]
@@ -298,9 +302,9 @@ def _detail(item):
         if raw.get("source"):
             tags.append(ui.pill(f"source: {raw.get('source')}", "neutral"))
         out.append(Div(*tags, cls="gl-tags"))
-        out.append(ui.md(raw.get("goal") or raw.get("content") or ""))
+        out.append(_md(raw.get("goal") or raw.get("content") or ""))
         if raw.get("notes"):
-            out.append(ui.info(Div(Strong("Notes: "), ui.md(raw.get("notes")))))
+            out.append(ui.info(Div(Strong("Notes: "), _md(raw.get("notes")))))
         created_raw = raw.get("created_at", "")
         updated_raw = raw.get("updated_at", "")
         if created_raw:
@@ -309,14 +313,14 @@ def _detail(item):
             out.append(ui.caption(f"Updated: {_ts_short(updated_raw)}"))
     elif cat == "inbox":
         out.append(Div(badge, cls="gl-tags"))
-        out.append(ui.md(raw.get("content") or ""))
+        out.append(_md(raw.get("content") or ""))
         if raw.get("timestamp"):
             out.append(ui.caption(f"Queued: {_ts_short(raw.get('timestamp'))}"))
         if raw.get("priority") is not None:
             out.append(ui.caption(f"Priority: {raw.get('priority')}"))
     elif cat == "reminder":
         out.append(Div(badge, cls="gl-tags"))
-        out.append(ui.md(raw["content"]))
+        out.append(_md(raw["content"]))
         if raw["ts"]:
             out.append(ui.caption(f"Fired: {_ts_short(raw['ts'])}"))
         out.append(ui.caption(f"Task ID: {raw['task_id']}"))
@@ -325,13 +329,13 @@ def _detail(item):
         content = raw.get("content") or ""
         if raw.get("type") == "needs_human":
             out.append(
-                ui.warning(Div(Strong(subject or "Action required"), ui.md(content)))
+                ui.warning(Div(Strong(subject or "Action required"), _md(content)))
             )
         else:
             out.append(Div(badge, cls="gl-tags"))
             if subject:
                 out.append(Strong(subject))
-            out.append(ui.md(content))
+            out.append(_md(content))
         if raw.get("timestamp"):
             out.append(ui.caption(f"Sent: {_ts_short(raw.get('timestamp'))}"))
     return out
