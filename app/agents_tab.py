@@ -133,12 +133,12 @@ def _transcript(history: list, source_path: str | None = None):
                 Div("🧑" if user else "🤖", cls="avatar"),
                 Div(
                     ui.caption(ts) if ts else "",
-                    ui.md(str(msg.get("content") or "_(no content)_")),
+                    ui.md(ui.clip(str(msg.get("content") or "_(no content)_"))),
                     (
                         # The stable id keeps it open across the 10s refresh.
                         ui.expander(
                             "Thinking...",
-                            ui.md(str(thinking)),
+                            ui.md(ui.clip(str(thinking))),
                             id=f"agent-think-{quote(ts, safe='') or i}",
                         )
                         if thinking
@@ -208,7 +208,7 @@ def _goal(name: str, g: dict):
             ui.pill(status.replace("_", " "), ui.status_tone(status)),
             ui.pill(f"🤝 → {name} ({g['delegated_to'].get('type') or '?'})", "info"),
         ),
-        ui.md(text) if text else "",
+        ui.md(ui.clip(text)) if text else "",
         ui.caption(" · ".join(meta)) if meta else "",
         (
             ui.caption(
@@ -218,7 +218,7 @@ def _goal(name: str, g: dict):
             if mid
             else ""
         ),
-        ui.info(f"**Notes:** {notes}") if notes else "",
+        ui.info(ui.clip(f"**Notes:** {notes}")) if notes else "",
         expanded=status == "in_progress",
     )
 
@@ -257,7 +257,7 @@ def _config(agent: dict):
     ]
     responsibilities = str(agent.get("responsibilities") or "").strip()
     if responsibilities:
-        out += [ui.md("**Responsibilities**"), ui.md(responsibilities)]
+        out += [ui.md("**Responsibilities**"), ui.md(ui.clip(responsibilities))]
     prompt = str(agent.get("system_prompt") or "").strip()
     if prompt:
         out += [

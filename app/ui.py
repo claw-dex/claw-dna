@@ -120,7 +120,7 @@ def _apply_color_markup(rendered: str) -> str:
 
 # Longest message shown in full: rendering time grows with length, and
 # messages can come from outside.
-MAX_MESSAGE_CHARS = 20_000
+MAX_MESSAGE_CHARS = 10_000
 
 
 def clip(text: str) -> str:
