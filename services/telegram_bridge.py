@@ -71,6 +71,15 @@ LOCK_FILE = BASE / "memory" / "telegram_bridge.lock"
 
 # --- Logging ---
 log = logging.getLogger("telegram_bridge")
+_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+_BOT_TOKEN_RE = re.compile(r"\bbot\d+:[\w-]+")
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Hide the bot token: request errors and tracebacks contain the full URL."""
+
+    def format(self, record):
+        return _BOT_TOKEN_RE.sub("bot[redacted]", super().format(record))
 
 
 def _setup_logging():
@@ -84,12 +93,13 @@ def _setup_logging():
     BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
         handlers=[
             logging.FileHandler(LOG_FILE),
             logging.StreamHandler(sys.stdout),
         ],
     )
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(_RedactingFormatter(_LOG_FORMAT))
 
 
 def _migrate_legacy_message_files():

@@ -658,3 +658,21 @@ def test_format_outbox_msg_info_has_no_badge(patch_telegram_paths):
     )
     assert "Status Report" not in out
     assert "ACTION REQUIRED" not in out
+
+
+def test_log_formatter_hides_bot_token():
+    import logging
+    import sys
+
+    import telegram_bridge as tb
+
+    token = "123456:AAbb-cc_DD"
+    try:
+        raise ConnectionError(f"/bot{token}/getUpdates refused")
+    except ConnectionError as exc:
+        record = logging.LogRecord(
+            "t", logging.ERROR, "f", 1, f"failed: {exc}", None, sys.exc_info()
+        )
+    out = tb._RedactingFormatter(tb._LOG_FORMAT).format(record)
+    assert token not in out
+    assert out.count("bot[redacted]/getUpdates") == 2

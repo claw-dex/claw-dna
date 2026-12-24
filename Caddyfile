@@ -19,6 +19,17 @@
         @blocked_backups path /backup /backup/* */agent_full_backup_*
         respond @blocked_backups 403
 
+        # Logs can contain tokens; the portal shows them instead.
+        @blocked_logs path /memory/logs /memory/logs/*
+        respond @blocked_logs 403
+
+        # Files here may come from other people. The sandbox stops an HTML or
+        # SVG file from acting as the logged-in portal user. PDFs do not open
+        # in a sandbox, and folder listings are made by Caddy itself.
+        header X-Content-Type-Options nosniff
+        @sandboxed not path *.pdf */
+        header @sandboxed Content-Security-Policy "sandbox allow-scripts allow-popups allow-downloads"
+
         root * /agent
         uri strip_prefix /_/agent
         file_server browse {
