@@ -73,6 +73,7 @@ from urllib.parse import urlsplit
 import requests
 
 from envelope import (
+    context_entry,
     dedup_key,
     ensure_id,
     make_from,
@@ -602,7 +603,7 @@ def fetch_slack_thread_context(
             by = "app"
         else:
             by = f"@{get_user_name(client, msg['user'], names)}"
-        messages.append({"by": by, "text": msg_text})
+        messages.append(context_entry(by, msg_text))
 
     # Keep only the last *limit* messages.
     return messages[-limit:]

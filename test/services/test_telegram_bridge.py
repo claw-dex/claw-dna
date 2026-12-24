@@ -787,6 +787,14 @@ def test_reminder_keeps_the_role_of_its_sender(chat, monkeypatch):
     ]
 
 
+def test_long_earlier_messages_are_cut(patch_telegram_paths):
+    tb = patch_telegram_paths
+    history: dict = {}
+    tb.append_chat_message(history, "c", "user", "x" * 50_000)
+    (entry,) = tb.build_chat_context(history, "c")
+    assert len(entry["text"]) < 2100
+
+
 def test_only_the_owner_can_unblock(chat, patch_telegram_paths):
     chat.owner, chat.chat_ids = "vin", ["1", "2"]
     patch_telegram_paths.add_block(chat.state, "666", "stranger")

@@ -42,6 +42,7 @@ from pathlib import Path
 import requests
 
 from envelope import (
+    context_entry,
     dedup_key,
     ensure_id,
     make_from,
@@ -715,7 +716,7 @@ def build_chat_context(history: dict, chat_id: str) -> list[dict]:
         selected = [last_bot] + selected[-9:]
 
     return [
-        {"by": "User" if m["role"] == "user" else "Agent", "text": m["text"]}
+        context_entry("User" if m["role"] == "user" else "Agent", m["text"])
         for m in selected
     ]
 

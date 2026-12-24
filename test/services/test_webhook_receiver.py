@@ -509,6 +509,28 @@ def test_unreadable_keepass_refuses_events(monkeypatch, secret_db):
     assert h._sent["code"] == 503 and items == []
 
 
+def test_room_is_measured_as_the_prompt_shows_it(patch_webhook_receiver_paths):
+    """heartbeat.sh writes each < and > as six characters."""
+    wr = patch_webhook_receiver_paths
+    size = wr.MAX_PENDING_CHARS // 2
+    assert wr._inbox_has_room({"content": "a" * size})
+    assert not wr._inbox_has_room({"content": "<" * size})
+
+
+def test_flood_does_not_fill_the_console_log(monkeypatch, patch_webhook_receiver_paths):
+    """The service manager never rotates the file with this output."""
+    import logging
+
+    wr = patch_webhook_receiver_paths
+    seen = {}
+    monkeypatch.setattr(wr.logging, "basicConfig", lambda **kw: seen.update(kw))
+    wr._setup_logging()
+    log_file, console = seen["handlers"]
+    log_file.close()
+    assert log_file.maxBytes and log_file.backupCount
+    assert console.level > logging.WARNING
+
+
 def test_flood_does_not_fill_the_inbox(monkeypatch, patch_webhook_receiver_paths):
     """Every waiting event goes into the agent's prompt, so their total is capped."""
     wr = patch_webhook_receiver_paths

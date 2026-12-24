@@ -2113,6 +2113,16 @@ def test_other_people_cannot_speak_inside_the_owners_message(patch_slack_paths, 
     assert item["context"] == [{"by": "app", "text": fake}]
 
 
+def test_long_earlier_messages_are_cut(patch_slack_paths):
+    client = FakeSlackClient(
+        history_messages=[{"bot_id": "B1", "text": "x" * 50_000, "ts": "1.0"}]
+    )
+    (entry,) = patch_slack_paths.fetch_slack_thread_context(
+        client, "C1", {"ts": "9.0"}, "BOT1"
+    )
+    assert len(entry["text"]) < 2100
+
+
 def test_same_words_from_two_messages_both_arrive(patch_slack_paths):
     sb = patch_slack_paths
     ctx = make_ctx(sb, owner_user_id="OWNER", chat_ids=["C1"])

@@ -697,7 +697,11 @@ def _sweep_once() -> None:
             _sweep_agent(a, name, now=now)
         except Exception as e:
             log.error(f"Sweep failed for agent={name}: {e}", exc_info=True)
-            surface_error("external_agent_api", e, context=f"sweep agent={name}")
+            surface_error(
+                "external_agent_api",
+                type(e).__name__,
+                context=f"sweep agent={name} (details in external_agent_api.log)",
+            )
 
 
 def _sweep_agent(a: dict, name: str, *, now: datetime) -> None:
@@ -839,7 +843,11 @@ def _sweeper_loop(stop_event: threading.Event) -> None:
             _sweep_once()
         except Exception as e:
             log.error(f"Sweep error: {e}", exc_info=True)
-            surface_error("external_agent_api", e, context="sweep")
+            surface_error(
+                "external_agent_api",
+                type(e).__name__,
+                context="sweep (details in external_agent_api.log)",
+            )
         try:
             HEARTBEAT_FILE.write_text(str(time.time()))
         except OSError:
@@ -1006,7 +1014,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send_json(400, {"status": "error", "detail": str(e)})
             except OSError as e:
                 log.error(f"Upload save failed for agent={name}: {e}", exc_info=True)
-                surface_error("external_agent_api", e, context=f"upload agent={name}")
+                surface_error(
+                    "external_agent_api",
+                    type(e).__name__,
+                    context=f"upload agent={name} (details in external_agent_api.log)",
+                )
                 return self._send_json(500, {"status": "error"})
             _touch_ping(name)
             log.info(f"agent={name} uploaded {len(body)} bytes -> {target}")

@@ -53,6 +53,9 @@ TRANSPORTS = ("webhook", "polling_script", "portal")
 # limit. Matches the history cap used elsewhere (append_to_history default).
 ORIGIN_MAP_MAX = 500
 
+# Longest earlier message quoted in the ``context`` field of an inbox message.
+CONTEXT_TEXT_MAX = 2000
+
 
 # ---------------------------------------------------------------------------
 # Structured ``from`` identity
@@ -98,6 +101,14 @@ def make_from(
     if role:
         out["role"] = str(role)
     return out
+
+
+def context_entry(by: str, text: str) -> dict:
+    """One earlier message for the ``context`` field, cut to a length that keeps
+    ten of them from crowding out the prompt."""
+    if len(text) > CONTEXT_TEXT_MAX:
+        text = text[:CONTEXT_TEXT_MAX] + "… [cut]"
+    return {"by": by, "text": text}
 
 
 def message_source(msg: dict) -> str | None:

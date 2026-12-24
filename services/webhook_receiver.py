@@ -73,7 +73,7 @@ REQUEST_TIMEOUT = 15  # seconds a client may stall before it is dropped
 INBOX_PART_MAX = 4096  # longest query, header list or body kept in the inbox
 # Every waiting event goes into the agent's next prompt. More than this and the
 # prompt would no longer fit, so further events get 429 until a cycle has run.
-MAX_PENDING_CHARS = 200_000
+MAX_PENDING_CHARS = 100_000
 LOG_MAX_BYTES = 20_000_000  # full payloads are logged; keep this file and 2 older
 
 # Headers that carry credentials: never logged, never put in the inbox.
@@ -124,9 +124,10 @@ def _setup_logging():
     """
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     HEARTBEAT_DIR.mkdir(parents=True, exist_ok=True)
-    # The service manager saves this output to a file that is never rotated.
+    # The service manager saves this output to a file that is never rotated, so
+    # nothing a sender can cause at will may go there.
     console = logging.StreamHandler(sys.stdout)
-    console.setLevel(logging.WARNING)
+    console.setLevel(logging.ERROR)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -238,7 +239,9 @@ def _inbox_has_room(item: dict) -> bool:
         and isinstance(i.get("from"), dict)
         and i["from"].get("transport") == "webhook"
     ]
-    return len(json.dumps(waiting)) + len(json.dumps(item)) <= MAX_PENDING_CHARS
+    text = json.dumps([*waiting, item])
+    # heartbeat.sh writes each < and > as \u003c and \u003e: six characters.
+    return len(text) + 5 * (text.count("<") + text.count(">")) <= MAX_PENDING_CHARS
 
 
 def _clip(text: str) -> str:
