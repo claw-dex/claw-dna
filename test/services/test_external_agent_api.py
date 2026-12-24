@@ -629,6 +629,19 @@ def test_api_health_needs_no_credentials(api):
     assert api("GET", "/health") == (200, {"status": "ok"})
 
 
+def test_api_error_report_has_no_request_text(api, patch_eaa_paths, monkeypatch):
+    def boom(*_args):
+        raise RuntimeError("EVIL")
+
+    errors = []
+    monkeypatch.setattr(
+        patch_eaa_paths, "surface_error", lambda *a, **k: errors.append(repr((a, k)))
+    )
+    monkeypatch.setattr(patch_eaa_paths, "_load_agents", boom)
+    assert api("GET", "/EVIL", "alpha", "alpha-secret")[0] == 500
+    assert len(errors) == 1 and "EVIL" not in errors[0]
+
+
 def test_append_outbox_makes_ids_text(patch_eaa_paths):
     base = {"type": "info", "subject": "s", "content": "c"}
     patch_eaa_paths._append_outbox("x", [{**base, "id": 7}, {**base, "id": {"a": 1}}])

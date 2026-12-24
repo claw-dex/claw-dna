@@ -33,12 +33,14 @@ import signal
 import sys
 import time
 import logging
+import re
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
+from envelope import SOURCES
 from shared import surface_error, write_to_inbox
 
 # --- Paths ---
@@ -73,6 +75,19 @@ _PROXY_HEADERS = {
     "x-forwarded-host",
     "x-real-ip",
     "host",
+}
+
+# ``?source=`` is only a label chosen by an anonymous sender, so it must not be
+# able to name a sender the agent trusts.
+_SOURCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+_RESERVED_SOURCES = (set(SOURCES) - {"github"}) | {
+    "agent",
+    "admin",
+    "member",
+    "operator",
+    "owner",
+    "system",
+    "user",
 }
 
 # --- Logging ---
@@ -136,6 +151,14 @@ def _write_heartbeat():
 # ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
+
+
+def _event_source(query: str) -> str | None:
+    """The ``?source=`` label, or None if missing, malformed or reserved."""
+    label = (parse_qs(query).get("source") or [""])[0]
+    if not _SOURCE_RE.fullmatch(label) or label.lower() in _RESERVED_SOURCES:
+        return None
+    return label
 
 
 def _clip(text: str) -> str:
@@ -210,11 +233,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
                 f"{self.command} {parsed.path}: {e}",
                 exc_info=True,
             )
+            # The self-heal prompt includes this report: no text from the sender.
             surface_error(
                 "webhook_receiver",
-                e,
+                type(e).__name__,
                 context=f"sub-handler {type(handler).__name__} "
-                f"{self.command} {parsed.path}",
+                "(details in webhook_receiver.log)",
             )
             try:
                 self._send_json(500, {"status": "error"})
@@ -297,10 +321,11 @@ class WebhookHandler(BaseHTTPRequestHandler):
             # transport="webhook" (delivery medium); source = the originating
             # system from the ?source= query param (e.g. github, ci) when given.
             # Omit source when unknown — never duplicate "webhook" into source.
-            _src_vals = parse_qs(parsed.query).get("source")
+            # The agent treats every transport="webhook" message as untrusted.
             from_obj = {"transport": "webhook"}
-            if _src_vals and _src_vals[0]:
-                from_obj["source"] = _src_vals[0]
+            source = _event_source(parsed.query)
+            if source:
+                from_obj["source"] = source
 
             inbox_item = {
                 "type": "event",
@@ -325,9 +350,19 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
         except TimeoutError:
             self._drop_stalled_client()
+        except RecursionError:
+            # Not a service error, for the same reason as a stalled client.
+            log.warning(
+                f"{self.command} from {self.client_address[0]}: nested too deep"
+            )
+            self._send_json(400, {"status": "error", "detail": "body nested too deep"})
         except Exception as e:
             log.error(f"Error handling {self.command} {self.path}: {e}", exc_info=True)
-            surface_error("webhook_receiver", e, context=f"{self.command} {self.path}")
+            surface_error(
+                "webhook_receiver",
+                type(e).__name__,
+                context="webhook request (details in webhook_receiver.log)",
+            )
             try:
                 self._send_json(500, {"status": "error"})
             except Exception:
@@ -366,7 +401,7 @@ def main():
             log.error(f"Sub-handler {name} start() failed: {e}", exc_info=True)
 
     # Start HTTP server in a thread
-    server = ThreadingHTTPServer(("0.0.0.0", WEBHOOK_PORT), WebhookHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", WEBHOOK_PORT), WebhookHandler)
     serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
     serve_thread.start()
     log.info(f"HTTP server started on port {WEBHOOK_PORT}")

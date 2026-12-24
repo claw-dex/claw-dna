@@ -288,6 +288,9 @@ members across Slack / Telegram).
   | `handle` | human-readable @display handle (also shown in the `content` prefix) |
   | `role` | `owner` or `member` — an **identity label only** (no permission gate) |
 
+  `transport: "webhook"` always means an unknown sender: `source` is then only a
+  label from the `?source=` query, and names of trusted senders are dropped.
+
   Examples: a GitHub event → `{source: "github", transport: "webhook"}`;
   a GitHub push → `{source: "github", transport: "webhook"}`; a Slack DM →
   `{source: "slack", transport: "polling_script"}`; a portal command →

@@ -2,7 +2,7 @@
 claw-dex/claw-dna - v2/base - Portal entry point (FastHTML).
 
 Run by bootstrap.sh:
-    uv run uvicorn server:asgi --host 0.0.0.0 --port 8081 --reload --reload-dir /agent/app
+    uv run uvicorn server:asgi --host 127.0.0.1 --port 8081 --reload --reload-dir /agent/app
 
 The portal shell (tab registry, layout, crash isolation, /app mount) lives in
 app/main.py and the tabs in app/<module>.py — edit those; uvicorn hot-reloads

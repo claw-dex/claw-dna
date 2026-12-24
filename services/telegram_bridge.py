@@ -7,14 +7,14 @@ Bridges the agent's inbox/outbox with a Telegram bot.
 - Polls Telegram every ~5s for incoming messages → saves to /agent/messages/inbox.json
 - Polls outbox.json every 60s and sends unsent messages to Telegram
 - Tracks sent message hashes to prevent duplicates (survives restarts)
-- Auto-discovers chat_id from the user's first message to the bot
+- The owner connects by sending the code shown in the portal outbox
 
 Setup:
   1. Create a bot via @BotFather on Telegram → get token
   2. Store token: uv run python scripts/keepass.py store --title "TELEGRAM_BOT_TOKEN" --username bot --password "<token>"
   3. Start via service manager:
        uv run python scripts/service_manager.py start telegram_bridge -- uv run python services/telegram_bridge.py
-  4. Message the bot on Telegram — it will auto-discover your chat ID
+  4. Send the bot the code shown in the portal (Command Center → Outbox)
   5. All future outbox messages will be forwarded to you on Telegram
 
 Management:
@@ -52,7 +52,12 @@ from envelope import (
     resolve_origin,
     sanitize_origin_map,
 )
-from shared import atomic_write_json, write_to_inbox, append_to_history
+from shared import (
+    append_to_history,
+    atomic_write_json,
+    write_to_inbox,
+    write_to_outbox,
+)
 
 # --- Paths ---
 BASE = Path("/agent")
@@ -308,8 +313,29 @@ def bot_is_addressed(msg: dict, bot_username: str, check_text: str) -> bool:
 
 
 def generate_passcode() -> str:
-    """Generate a cryptographically secure random 4-digit passcode (zero-padded)."""
-    return f"{secrets.randbelow(10000):04d}"
+    """Generate a cryptographically secure random 8-digit passcode (zero-padded)."""
+    return f"{secrets.randbelow(10**8):08d}"
+
+
+def ensure_owner_code(state: dict) -> None:
+    """Create the code the owner must send first, and show it in the portal.
+
+    Anyone can find a Telegram bot, so the first person to write is not
+    necessarily the owner. This also covers a failed read of the saved chat IDs.
+    """
+    if state.get("owner_code"):
+        return
+    code = generate_passcode()
+    message = {
+        "type": "needs_human",
+        "subject": "Connect your Telegram account",
+        "content": f"Send this code to the bot on Telegram to become its owner: {code}",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    if write_to_outbox([message]):
+        state["owner_code"] = code
+        save_state(state)
+        log.info("Owner code written to the outbox (see the portal)")
 
 
 # ---------------------------------------------------------------------------
@@ -1655,7 +1681,7 @@ def _process_authorized_message(
     history_key: str | None = None,
     bot_username: str = "",
     from_user_id: str = "",
-    owner_username: str | None = None,
+    owner_id: str = "",
 ):
     """Process an authorized incoming message (text and/or media) into an inbox item.
 
@@ -1798,16 +1824,9 @@ def _process_authorized_message(
     chat_text = effective_text or "(media)"
     append_chat_message(chat_history, hkey, "user", chat_text)
 
-    # role is an identity label only (no permission gating). Telegram
-    # identifies the owner by username.
-    def _norm(name):
-        return str(name or "").lstrip("@").strip().lower()
-
-    role = (
-        "owner"
-        if owner_username and _norm(from_user) == _norm(owner_username)
-        else "member"
-    )
+    # The owner is the first authorized account. Compare ids: anyone can take
+    # the owner's name.
+    role = "owner" if from_user_id and from_user_id == owner_id else "member"
     # source="telegram" (origin); transport="polling_script" — the telegram
     # bridge long-polls Telegram and writes the message into the inbox.
     from_obj = make_from(
@@ -1963,12 +1982,12 @@ def poll_updates(
                     history_key,
                     bot_username,
                     from_user_id=from_user_id,
-                    owner_username=owner_username,
+                    owner_id=chat_ids[0],
                 )
 
             # ── GROUP CHAT — special auth path ───────────────────────────────────────
             elif group_chat:
-                # Groups are never auto-discovered and never get passcode challenges.
+                # Groups never become the owner and never get passcode challenges.
                 # A group becomes authorized when an already-authorized user (identified
                 # by their Telegram user-ID, which equals their private chat-ID) sends
                 # a message in it.  That user's private chat-ID must already be in
@@ -1997,6 +2016,8 @@ def poll_updates(
                         state,
                         history_key,
                         bot_username,
+                        from_user_id=from_user_id,
+                        owner_id=chat_ids[0],
                     )
                 else:
                     # Group not authorized — tell them how to add it
@@ -2016,10 +2037,24 @@ def poll_updates(
                         parse_mode="MarkdownV2",
                     )
 
-            # ── PRIVATE CHAT — owner auto-discovery (first-ever DM) ─────────────────
+            # ── PRIVATE CHAT — no owner yet: ask for the code from the portal ───────
+            elif not chat_ids and check_text != state.get("owner_code"):
+                ensure_owner_code(state)
+                log.info(f"No owner yet: asked @{from_user} for the owner code")
+                tg(
+                    token,
+                    "sendMessage",
+                    chat_id=from_chat,
+                    text=(
+                        "🔐 This bot has no owner yet. If it is yours, send the code "
+                        "shown in your agent portal (Command Center → Outbox)."
+                    ),
+                )
+
+            # ── PRIVATE CHAT — correct code: this is the owner ──────────────────────
             elif not chat_ids and from_chat:
-                # First-ever private message: auto-accept as owner (no passcode)
-                log.info(f"Auto-discovered owner: @{from_user} (chat_id: {from_chat})")
+                del state["owner_code"]
+                log.info(f"Owner connected: @{from_user} (chat_id: {from_chat})")
                 owner_username = from_user
                 chat_ids.append(from_chat)
                 keepass_store(
@@ -2035,20 +2070,10 @@ def poll_updates(
                     group="System",
                 )
                 log.info("Owner username and chat ID saved to KeePass.")
-                _process_authorized_message(
-                    token,
-                    msg,
-                    text,
-                    from_user,
-                    from_chat,
-                    chat_history,
-                    inbox_items,
-                    state,
-                    history_key,
-                    bot_username,
-                    from_user_id=from_user_id,
-                    owner_username=owner_username,
-                )
+                welcome = "✅ You are connected as the owner. I'll forward your messages to the agent."
+                tg(token, "sendMessage", chat_id=from_chat, text=welcome)
+                append_chat_message(chat_history, history_key, "bot", welcome)
+                # The code itself is NOT forwarded to the agent inbox.
 
             # ── PRIVATE CHAT — active passcode challenge ─────────────────────────────
             elif from_chat in state["pending_authorizations"]:
@@ -2066,7 +2091,7 @@ def poll_updates(
                         parse_mode="MarkdownV2",
                         text=(
                             "🔐 *Access pending*\n\n"
-                            "A 4\\-digit passcode was sent to the bot owner\\.\n"
+                            "An 8\\-digit passcode was sent to the bot owner\\.\n"
                             "Please enter that passcode here to gain access\\.\n\n"
                             f"_{remaining} attempt{'s' if remaining != 1 else ''} remaining_"
                         ),
@@ -2180,7 +2205,7 @@ def poll_updates(
                         "sendMessage",
                         chat_id=from_chat,
                         text=(
-                            "🔐 A 4-digit passcode has been sent to the owner.\n"
+                            "🔐 An 8-digit passcode has been sent to the owner.\n"
                             "Please enter it here to gain access:"
                         ),
                     )
@@ -2426,7 +2451,7 @@ def main():
             "   Or via CLI: uv run python scripts/keepass.py store "
             "--title 'TELEGRAM_BOT_TOKEN' --username bot --password '<your_token>'\n"
             "5. Start the telegram_bridge service again\n"
-            "6. Message the bot on Telegram — it will auto-discover your chat ID"
+            "6. Send the bot the code shown in the portal outbox"
         )
         sys.exit(1)
 
@@ -2469,9 +2494,13 @@ def main():
     if chat_ids:
         log.info(f"Using saved chat_ids: {chat_ids}")
     else:
-        log.info("No chat_ids saved. Message the bot on Telegram to auto-discover it.")
+        log.info("No chat_ids saved. Waiting for the owner code on Telegram.")
 
     state = load_state()
+    if chat_ids:
+        state.pop("owner_code", None)
+    else:
+        ensure_owner_code(state)
     chat_history = load_chat_history()
     last_outbox_check = 0.0
 

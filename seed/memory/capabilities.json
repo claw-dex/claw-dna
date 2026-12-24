@@ -163,7 +163,7 @@
   {
     "id": "telegram_bridge",
     "name": "Telegram Bridge",
-    "description": "Bridges inbox/outbox with a Telegram bot; polls for incoming messages, forwards outbox to Telegram, auto-discovers chat ID; supports /remind, /note, /notes, /status, /goals, /services commands; writes heartbeat for liveness monitoring",
+    "description": "Bridges inbox/outbox with a Telegram bot; polls for incoming messages, forwards outbox to Telegram, connects the owner with a code from the portal outbox; supports /remind, /note, /notes, /status, /goals, /services commands; writes heartbeat for liveness monitoring",
     "category": "communication",
     "enabled": false
   },

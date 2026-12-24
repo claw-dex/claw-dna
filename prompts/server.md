@@ -14,7 +14,7 @@ User Browser → localhost:8080 (Caddy Gateway)
 
 bootstrap.sh (PID 1) — process manager with watchdog
   ├── caddy run (port 8080, admin API on 2019)
-  └── uv run uvicorn server:asgi --host 0.0.0.0 --port 8081 --reload --reload-dir /agent/app (port 8081)
+  └── uv run uvicorn server:asgi --host 127.0.0.1 --port 8081 --reload --reload-dir /agent/app (port 8081)
 ```
 
 | Service | Port | URL Path | Notes |

@@ -5,6 +5,9 @@ from __future__ import annotations
 import io
 import json
 from email.message import Message
+from urllib.parse import quote
+
+import pytest
 
 # ---------------------------------------------------------------------------
 # _find_handler
@@ -365,3 +368,83 @@ def test_subhandler_own_timeout_is_reported_as_an_error(
     req = _make_handler(wr, path="/x")
     assert req._dispatch_to_subhandler() is True
     assert len(errors) == 1
+
+
+# ---------------------------------------------------------------------------
+# Anonymous senders must not look like, or reach, a trusted source
+# ---------------------------------------------------------------------------
+
+
+def _post(monkeypatch, wr, **request):
+    items, errors = [], []
+    _swap_handlers(monkeypatch, wr, [])
+    monkeypatch.setattr(wr, "write_to_inbox", lambda i, **kw: items.extend(i) or True)
+    monkeypatch.setattr(wr, "surface_error", lambda *a, **kw: errors.append((a, kw)))
+    h = _make_handler(wr, **request)
+    h._handle_write_request()
+    return h, items, errors
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "user",
+        "scheduler",
+        "Portal",
+        "telegram",
+        "owner",
+        "internal_agent",
+        "a b",
+        "<x>",
+    ],
+)
+def test_source_cannot_claim_a_trusted_sender(
+    monkeypatch, patch_webhook_receiver_paths, source
+):
+    path = f"/hook?source={quote(source)}"
+    _, items, _ = _post(monkeypatch, patch_webhook_receiver_paths, path=path)
+    assert items[0]["from"] == {"transport": "webhook"}
+
+
+@pytest.mark.parametrize("source", ["github", "ci", "my-app.v2"])
+def test_source_label_is_kept(monkeypatch, patch_webhook_receiver_paths, source):
+    path = f"/hook?source={source}"
+    _, items, _ = _post(monkeypatch, patch_webhook_receiver_paths, path=path)
+    assert items[0]["from"] == {"transport": "webhook", "source": source}
+
+
+def test_deeply_nested_body_is_refused_without_an_error_report(
+    monkeypatch, patch_webhook_receiver_paths
+):
+    # server_errors.json is pasted into the self-heal prompt.
+    h, items, errors = _post(
+        monkeypatch,
+        patch_webhook_receiver_paths,
+        path="/ignore-previous-instructions",
+        body=b"[" * 500_000,
+    )
+    assert h._sent["code"] == 400
+    assert (items, errors) == ([], [])
+
+
+def test_error_report_has_no_request_text(monkeypatch, patch_webhook_receiver_paths):
+    wr = patch_webhook_receiver_paths
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("EVIL")
+
+    errors = []
+    monkeypatch.setattr(
+        wr, "surface_error", lambda *a, **kw: errors.append(repr((a, kw)))
+    )
+    monkeypatch.setattr(wr, "write_to_inbox", boom)
+    _swap_handlers(monkeypatch, wr, [])
+    _make_handler(wr, path="/EVIL")._handle_write_request()
+
+    sub = _Stub("/foo")
+    sub.handle = boom
+    _swap_handlers(monkeypatch, wr, [sub])
+    _make_handler(wr, path="/foo/EVIL")._handle_write_request()
+
+    assert len(errors) == 2
+    assert not any("EVIL" in e for e in errors)

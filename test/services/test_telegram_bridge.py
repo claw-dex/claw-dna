@@ -255,13 +255,13 @@ def test_bot_is_addressed_negative(patch_telegram_paths):
 def test_generate_passcode_format(patch_telegram_paths):
     for _ in range(20):
         code = patch_telegram_paths.generate_passcode()
-        assert len(code) == 4
+        assert len(code) == 8
         assert code.isdigit()
 
 
 def test_generate_passcode_zero_pads(monkeypatch, patch_telegram_paths):
     monkeypatch.setattr(patch_telegram_paths.secrets, "randbelow", lambda _n: 7)
-    assert patch_telegram_paths.generate_passcode() == "0007"
+    assert patch_telegram_paths.generate_passcode() == "00000007"
 
 
 # ---------------------------------------------------------------------------
@@ -676,3 +676,83 @@ def test_log_formatter_hides_bot_token():
     out = tb._RedactingFormatter(tb._LOG_FORMAT).format(record)
     assert token not in out
     assert out.count("bot[redacted]/getUpdates") == 2
+
+
+# ---------------------------------------------------------------------------
+# Who may become the owner
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def chat(monkeypatch, patch_telegram_paths):
+    """Feed messages through poll_updates; keeps the bridge's state."""
+    tb = patch_telegram_paths
+
+    class Chat:
+        state = tb.load_state()
+        owner = None
+        chat_ids: list = []
+        outbox: list = []
+        saved: dict = {}
+
+        def send(self, user_id, text, *, group=None, **sender):
+            update = {
+                "update_id": self.state["last_update_id"] + 1,
+                "message": {
+                    "text": text,
+                    "from": {"id": user_id, **sender},
+                    "chat": (
+                        {"id": group, "type": "group"}
+                        if group
+                        else {"id": user_id, "type": "private"}
+                    ),
+                },
+            }
+            monkeypatch.setattr(
+                tb, "tg", lambda _t, method, **kw: [update] * (method == "getUpdates")
+            )
+            self.owner, self.chat_ids, items = tb.poll_updates(
+                "t", self.state, self.owner, self.chat_ids, {}, "mybot"
+            )
+            return items
+
+    c = Chat()
+    c.chat_ids, c.outbox, c.saved = [], [], {}
+    monkeypatch.setattr(tb, "write_to_outbox", lambda m: c.outbox.extend(m) or True)
+    monkeypatch.setattr(
+        tb,
+        "keepass_store",
+        lambda title, _u, value, **k: c.saved.update({title: value}),
+    )
+    return c
+
+
+def test_first_stranger_does_not_become_owner(chat):
+    assert chat.send(666, "/heartbeat", username="stranger") == []
+    assert chat.send(666, "00000000x", username="stranger") == []
+    assert (chat.chat_ids, chat.owner, chat.saved) == ([], None, {})
+    # The code is shown in the portal once.
+    assert len(chat.outbox) == 1
+    assert chat.state["owner_code"] in chat.outbox[0]["content"]
+
+
+def test_owner_connects_with_the_code_once(chat, patch_telegram_paths):
+    patch_telegram_paths.ensure_owner_code(chat.state)
+    code = chat.state["owner_code"]
+    assert chat.send(1, f" {code} ", username="vin") == []  # code is not forwarded
+    assert chat.chat_ids == ["1"]
+    assert "owner_code" not in chat.state
+
+    assert chat.send(666, code, username="stranger") == []
+    assert chat.chat_ids == ["1"]
+    (item,) = chat.send(1, "hello", username="vin")
+    assert item["from"]["role"] == "owner"
+
+
+def test_owner_role_needs_the_owner_account(chat):
+    chat.owner, chat.chat_ids = "vin", ["1", "2"]
+    # A connected member without a username, using the owner's name.
+    (item,) = chat.send(2, "hi", first_name="vin")
+    assert item["from"]["role"] == "member"
+    (item,) = chat.send(1, "@mybot hi", group=-5, username="renamed")
+    assert item["from"]["role"] == "owner"

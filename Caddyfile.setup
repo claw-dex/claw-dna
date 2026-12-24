@@ -37,7 +37,11 @@
 
         root * /agent
         uri strip_prefix /_/agent
-        file_server browse
+        # No index pages: a folder URL must always give Caddy's own listing.
+        file_server browse {
+            index .disabled
+            hide .disabled
+        }
     }
     handle /_/* {
         respond 404

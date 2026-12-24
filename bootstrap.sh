@@ -82,7 +82,7 @@ PORTAL_PID=""
 # but its child (the actual uvicorn portal process) keeps the port open.
 # The pattern includes the port so it only matches the production portal
 # (not e.g. a test server on another port that also runs server:asgi).
-PORTAL_PATTERN="uvicorn server:asgi --host 0.0.0.0 --port 8081"
+PORTAL_PATTERN="uvicorn server:asgi --host [0-9.]+ --port 8081"
 PORTAL_HEALTH_URL="http://localhost:8081/app/healthz"
 PORTAL_FAILS=0
 kill_stale_portal() {
@@ -176,7 +176,8 @@ start_portal() {
     echo -e "${DIM}[$(date -Is)] Starting portal (FastHTML/uvicorn) on port 8081...${NC}"
     # Portal is mounted at /app/ inside the app (see app/main.py); --reload
     # hot-reloads on any .py change under app/ (the shell + all tab modules).
-    cd /agent && uv run uvicorn server:asgi --host 0.0.0.0 --port 8081 \
+    # Loopback only: the portal login is checked by Caddy, not by the portal.
+    cd /agent && uv run uvicorn server:asgi --host 127.0.0.1 --port 8081 \
         --reload --reload-dir /agent/app --proxy-headers --forwarded-allow-ips '*' &
     PORTAL_PID=$!
     PORTAL_FAILS=0

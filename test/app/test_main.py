@@ -108,6 +108,60 @@ class TestCrossSiteWrites:
         r = client.post(self.PATH, data=self.DATA, headers={"Origin": "null"})
         assert r.status_code == 403
 
+    @pytest.mark.parametrize(
+        "host, login, expected",
+        [
+            # DNS rebinding: evil.example now points at the container.
+            ("evil.example:8080", False, 403),
+            # The browser never sends the portal login to evil.example.
+            ("evil.example:8080", True, 200),
+            ("localhost:8080", False, 200),
+            ("127.0.0.1:8080", False, 200),
+            ("[::1]:8080", False, 200),
+            ("myagent:8080", False, 200),
+            ("nas.local:8080", False, 200),
+        ],
+    )
+    def test_dns_rebinding(self, client, monkeypatch, host, login, expected):
+        import app.main
+
+        monkeypatch.setattr(app.main, "_login_enabled", lambda: login)
+        r = client.post(
+            self.PATH,
+            data=self.DATA,
+            headers={"Host": host, "Origin": f"http://{host}"},
+        )
+        assert r.status_code == expected
+
+    def test_https_domain_needs_no_setup(self, client, monkeypatch):
+        import app.main
+
+        monkeypatch.setattr(app.main, "_login_enabled", lambda: False)
+        host = "portal.example.com"
+        r = client.post(
+            self.PATH,
+            data=self.DATA,
+            headers={"Host": host, "Origin": f"https://{host}"},
+        )
+        assert r.status_code == 200
+
+    def test_plain_http_public_url_is_allowed(self, client, sandbox, monkeypatch):
+        import app.main
+
+        monkeypatch.setattr(app.main, "_login_enabled", lambda: False)
+        cfg = sandbox / "memory" / "portal_config.json"
+        cfg.write_text('{"public_url": "http://agent.example.org:8080"}')
+        host = "agent.example.org:8080"
+        try:
+            r = client.post(
+                self.PATH,
+                data=self.DATA,
+                headers={"Host": host, "Origin": f"http://{host}"},
+            )
+        finally:
+            cfg.unlink()
+        assert r.status_code == 200
+
     def test_cross_site_get_is_not_blocked(self, client):
         r = client.get("/app/healthz", headers={"Origin": "https://evil.example"})
         assert r.status_code == 200

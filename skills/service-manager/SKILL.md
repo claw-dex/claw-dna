@@ -52,17 +52,17 @@ uv run python scripts/service_manager.py start webhook 8083 -- python3 webhook_s
 # Start a service and mark it to auto-restart on every heartbeat
 uv run python scripts/service_manager.py start webhook 8083 --auto-start -- python3 webhook_server.py
 
-# Start a Jupyter notebook on port 8088
+# Start a Jupyter notebook on port 8088 (keep its token: a notebook can run any command)
 uv run python scripts/service_manager.py start jupyter 8088 -- \
-  jupyter notebook --no-browser --port=8088 --ip=0.0.0.0 --NotebookApp.token=''
+  jupyter notebook --no-browser --port=8088 --ip=127.0.0.1
 
 # Start a FastAPI app on port 8085
 uv run python scripts/service_manager.py start myapi 8085 -- \
-  uvicorn app:app --host 0.0.0.0 --port 8085
+  uvicorn app:app --host 127.0.0.1 --port 8085
 
 # Start a simple static file server on port 8084
 uv run python scripts/service_manager.py start fileserver 8084 -- \
-  python3 -m http.server 8084 --directory /agent/workspace
+  python3 -m http.server 8084 --bind 127.0.0.1 --directory /agent/workspace
 
 # Check its status
 uv run python scripts/service_manager.py status webhook
@@ -133,6 +133,7 @@ The webhook_receiver (`port 8082`) already has `health_url` configured.
 
 ## Port Allocation Rules
 
+- Bind services to `127.0.0.1`. To reach one from outside, add a Caddy route, so the portal login applies
 - Only use ports 8083–8090 for new services (8082 is reserved for webhook_receiver)
 - Check `service_manager.py list` before starting to avoid port conflicts
 - Always log new port bindings in your journal entry

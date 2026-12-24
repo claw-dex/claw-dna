@@ -1086,8 +1086,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception as e:
             log.error(f"Error handling {self.command} {self.path}: {e}", exc_info=True)
+            # The self-heal prompt includes this report: no text from the sender.
             surface_error(
-                "external_agent_api", e, context=f"{self.command} {self.path}"
+                "external_agent_api",
+                type(e).__name__,
+                context="HTTP request (details in external_agent_api.log)",
             )
             try:
                 self._send_json(500, {"status": "error"})
@@ -1110,7 +1113,7 @@ def main():
     log.info("External Agent API starting up")
     log.info("=" * 60)
 
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), _Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), _Handler)
     serve_thread = threading.Thread(
         target=server.serve_forever, name="external-api-http", daemon=True
     )

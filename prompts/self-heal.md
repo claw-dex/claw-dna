@@ -78,7 +78,7 @@ If `server_restart.sh` fails, do it manually:
 ```bash
 # Find and kill stale portal processes (never kill PID 1)
 # (with --reload the server runs in a child of the uvicorn reloader — kill both)
-for pid in $(pgrep -f "uvicorn server:asgi --host 0.0.0.0 --port 8081"); do
+for pid in $(pgrep -f "uvicorn server:asgi --host [0-9.]+ --port 8081"); do
     [ "$pid" != 1 ] && { pkill -P "$pid"; kill "$pid"; }
 done
 sleep 12   # the watchdog checks every 10s

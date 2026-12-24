@@ -7,7 +7,7 @@ description: Set up and manage the Telegram bridge service that connects the age
 
 **Service:** `services/telegram_bridge.py`
 
-Long-running bridge that polls Telegram every ~5s for incoming messages (saved to `/agent/messages/inbox.json`) and forwards outbox messages to Telegram every 60s. Chat IDs are auto-discovered when the user first messages the bot.
+Long-running bridge that polls Telegram every ~5s for incoming messages (saved to `/agent/messages/inbox.json`) and forwards outbox messages to Telegram every 60s. The owner connects once with a code shown in the portal; the chat ID is then saved automatically.
 
 ## Prerequisites
 
@@ -29,7 +29,7 @@ uv run python scripts/keepass.py store \
   --group "API Keys"
 ```
 
-> `TELEGRAM_CHAT_ID` and `TELEGRAM_OWNER_USERNAME` are auto-populated by the bridge when you send your first message — do not store them manually unless migrating an existing setup.
+> `TELEGRAM_CHAT_ID` and `TELEGRAM_OWNER_USERNAME` are auto-populated by the bridge when the owner connects — do not store them manually unless migrating an existing setup.
 
 ## Setup Steps
 
@@ -51,11 +51,14 @@ To have the bridge auto-restart on every heartbeat cycle, add `--auto-start`:
 uv run python scripts/service_manager.py start telegram_bridge --auto-start -- uv run python services/telegram_bridge.py
 ```
 
-### 3. Send the first message to auto-discover your chat ID
+### 3. Connect the owner
 
-Open Telegram, find your bot by its `@username`, and send any message (e.g., `/heartbeat`).
+Anyone can find a Telegram bot, so the owner must prove who they are:
 
-The bridge detects the incoming message, extracts your chat ID, and writes it to KeePass automatically. Confirm it was saved:
+1. On first start the bridge writes an 8-digit code to the outbox (portal → Command Center → Outbox)
+2. The owner finds the bot by its `@username` and sends that code
+
+Give the code only to the owner, never to anyone who asks for it. The bridge then writes the chat ID to KeePass automatically. Confirm it was saved:
 
 ```bash
 uv run python scripts/keepass.py get "TELEGRAM_CHAT_ID"
@@ -125,9 +128,10 @@ tail -f /agent/memory/logs/telegram_bridge.log
 - Confirm the token is valid: `uv run python scripts/keepass.py get "TELEGRAM_BOT_TOKEN"`
 - Ensure no other process is consuming the same bot's `getUpdates` long-poll (only one bridge per token)
 
-**Chat ID was not auto-discovered:**
+**The owner could not connect:**
 - Confirm you messaged the correct bot (its `@username` must match the one BotFather assigned)
-- Check the logs for `"New chat_id discovered"` or any KeePass write error
+- Confirm the code matches `owner_code` in `/agent/memory/telegram_state.json`
+- Check the logs for `"Owner connected"` or any KeePass write error
 - Manually store the chat ID if needed:
   ```bash
   uv run python scripts/keepass.py store \

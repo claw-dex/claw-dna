@@ -2,7 +2,7 @@
 claw-dex/claw-dna - v2/base - FastHTML Portal shell.
 
 Served via the /agent/server.py entry point:
-    uv run uvicorn server:asgi --host 0.0.0.0 --port 8081 --reload --reload-dir /agent/app
+    uv run uvicorn server:asgi --host 127.0.0.1 --port 8081 --reload --reload-dir /agent/app
 The shell lives here (inside app/) so uvicorn's --reload-dir /agent/app
 hot-reloads it together with the tab modules.
 
@@ -26,6 +26,7 @@ Routes registered by a module are namespaced by its slug (/memory/…, /chat/…
 from __future__ import annotations
 
 import importlib
+import ipaddress
 import os
 import secrets
 import sys
@@ -33,6 +34,7 @@ import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
 if str(AGENT_DIR) not in sys.path:
@@ -133,6 +135,25 @@ def _session_secret() -> str:
 
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_AUTH_ROUTE_URL = "http://localhost:2019/id/portal_auth"  # see portal_config.py
+
+
+def _login_enabled() -> bool:
+    """True if Caddy asks for the portal login."""
+    try:
+        with urlopen(_AUTH_ROUTE_URL, timeout=2) as resp:
+            return resp.status == 200
+    except OSError:
+        return False
+
+
+def _is_private_name(host: str) -> bool:
+    """True for hosts an outsider cannot point at this container through DNS."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return "." not in host or host.endswith((".localhost", ".local", ".internal"))
 
 
 def _csrf_guard(req):
@@ -147,6 +168,11 @@ def _csrf_guard(req):
     ``public_url`` (memory/portal_config.json) is accepted instead. None of
     these can be set by a cross-site HTML form. Runs as the FastHTML
     ``before=`` hook, so it covers every route incl. tab modules'.
+
+    A matching host is not enough when the portal has no login: a website can
+    point its own domain at this container (DNS rebinding) and then send
+    requests as "same site". Such a page always uses plain http, because the
+    container has no certificate for that domain.
     """
     if req.method.upper() in _SAFE_METHODS:
         return None
@@ -169,6 +195,18 @@ def _csrf_guard(req):
         allowed.add(public)
     if netloc not in allowed:
         return PlainTextResponse("Cross-site request blocked", status_code=403)
+    if (
+        netloc != public
+        and urlsplit(source).scheme == "http"
+        and not _is_private_name(urlsplit(source).hostname or "")
+        and not _login_enabled()
+    ):
+        return PlainTextResponse(
+            f"Blocked: {netloc} is not a known address of this portal. Turn on the "
+            "portal login, or run: uv run python scripts/portal_config.py hostname "
+            f"--set http://{netloc}",
+            status_code=403,
+        )
     return None
 
 
