@@ -61,6 +61,7 @@ import json
 
 from envelope import make_from
 from shared import (
+    atomic_write_json,
     DEAD_SUBPROCESS_HINTS,
     EFFORT_LEVELS,
     FATAL_SDK_ERROR_HINTS,
@@ -449,12 +450,58 @@ def _notify_main_inbox_on_timeout(
     write_to_inbox([envelope], inbox_file=INBOX_FILE, dedup=False)
 
 
+def _notify_main_inbox_on_failure(
+    agent_name: str, ids: list[str], prompt_snippet: str, reason: str
+) -> None:
+    """Tell the main agent that a task was taken from the inbox but failed.
+
+    The task is not retried here: the turn may already have done part of it.
+    """
+    snippet = (prompt_snippet or "").strip()
+    if len(snippet) > _TIMEOUT_SNIPPET_LEN:
+        snippet = snippet[:_TIMEOUT_SNIPPET_LEN] + "…"
+    envelope: dict = {
+        "type": "message",
+        "source": "internal_agent_chat",
+        "subject": f"[{agent_name}] task not completed",
+        "content": (
+            f"Internal agent '{agent_name}' did not complete a task: "
+            f"{reason[:_TIMEOUT_SNIPPET_LEN]}\n"
+            f"Message IDs: {', '.join(ids)}\n"
+            f"Task snippet: {snippet!r}\n\n"
+            "It may be partly done. Check before sending it again, or tell the "
+            "user if the cause needs them (for example a usage limit)."
+        ),
+        "agent": agent_name,
+        "failed_ids": ids,
+        "timestamp": _now_iso(),
+    }
+    if not write_to_inbox([envelope], inbox_file=INBOX_FILE, dedup=False):
+        log.warning("[%s] failed to notify main inbox of a failed task", agent_name)
+
+
+def _is_task(msg) -> bool:
+    """True for the inbox entries an internal agent works on."""
+    return isinstance(msg, dict) and msg.get("type") in ("message", "goal")
+
+
+def _group_key(msg: dict) -> str:
+    """Messages with the same reply_to are answered in one turn."""
+    reply_to = msg.get("reply_to")
+    return str(reply_to) if reply_to else "__none__"
+
+
 def _agent_dir(name: str) -> Path:
     return INTERNAL_DIR / name
 
 
 def _inbox_path(name: str) -> Path:
     return _agent_dir(name) / "inbox.json"
+
+
+def _in_flight_path(name: str) -> Path:
+    """The task being worked on. Left behind only when a turn was cut off."""
+    return _agent_dir(name) / "in_flight.json"
 
 
 def _inbox_history_path(name: str) -> Path:
@@ -1545,8 +1592,46 @@ class InternalAgentSession:
 
     # ── worker loop ────────────────────────────────────────────
 
+    def _report_interrupted_task(self) -> None:
+        """Tell the main agent about a task cut off by the last shutdown."""
+        path = _in_flight_path(self.name)
+        try:
+            task = json.loads(path.read_text())
+            _notify_main_inbox_on_failure(
+                agent_name=self.name,
+                ids=task["ids"],
+                prompt_snippet=task["prompt"],
+                reason="the service restarted while it was running",
+            )
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            log.warning("[%s] could not report interrupted task: %s", self.name, exc)
+        path.unlink(missing_ok=True)
+
+    async def _run_tracked_turn(self, reply_to: str, msgs: list) -> None:
+        """Run one turn, with a marker on disk in case it is cut off."""
+        ids = [m["id"] for m in msgs]
+        prompt = self._build_user_prompt(msgs)
+        path = _in_flight_path(self.name)
+        try:
+            atomic_write_json(path, {"ids": ids, "prompt": prompt})
+        except OSError as exc:
+            log.warning("[%s] could not write in-flight marker: %s", self.name, exc)
+        # No `finally`: a cancelled turn must leave the marker for the next start.
+        try:
+            await self._run_turn_for_group(reply_to, msgs)
+        except Exception as exc:
+            _notify_main_inbox_on_failure(
+                agent_name=self.name, ids=ids, prompt_snippet=prompt, reason=str(exc)
+            )
+            path.unlink(missing_ok=True)
+            raise
+        path.unlink(missing_ok=True)
+
     async def _worker(self) -> None:
         loop = asyncio.get_running_loop()
+        self._report_interrupted_task()
         while not self._stop_event.is_set():
             # Wait until the sweeper notifies us (or we self-trigger).
             await loop.run_in_executor(None, self._pending_drain.wait)
@@ -1598,36 +1683,39 @@ class InternalAgentSession:
                 )
 
     async def _drain_and_process_all(self) -> None:
-        """Pop the inbox, group by reply_to, run a turn per group.
+        """Take one reply_to group at a time from the inbox and run its turn.
 
         Loops until the inbox is empty so messages that arrive while we
         are mid-turn are processed in the same drain pass — but checks
-        the stop flag between turns so shutdown is prompt.
+        the stop flag between turns so shutdown is prompt. Groups that have
+        not started stay in the inbox, so a restart does not lose them.
         """
         with self._lock:
             self._busy = True
         try:
             while not self._stop_event.is_set():
-                groups = self._pop_and_group_inbox()
-                if not groups:
+                groups = self._pop_and_group_inbox(first_group_only=True)
+                if groups is None:
                     return
-                # Deterministic order: earliest timestamp first.
-                ordered = sorted(
-                    groups.items(),
-                    key=lambda kv: min(str(m.get("timestamp") or "") for m in kv[1])
-                    or "",
-                )
-                for reply_to, msgs in ordered:
-                    if self._stop_event.is_set():
-                        return
-                    await self._run_turn_for_group(reply_to, msgs)
+                for reply_to, msgs in groups.items():
+                    await self._run_tracked_turn(reply_to, msgs)
+                if (
+                    self._sdk is None
+                    or self._reconnect_cooldown_until > time.monotonic()
+                ):
+                    # Claude is down: keep the other tasks for the next sweep.
+                    return
         finally:
             with self._lock:
                 self._busy = False
 
-    def _pop_and_group_inbox(self) -> dict:
+    def _pop_and_group_inbox(self, first_group_only: bool = False) -> dict | None:
         """Atomically empty inbox.json; archive every popped item; return
-        {reply_to_key: [stamped_msgs]} for processing.
+        {reply_to_key: [stamped_msgs]} for processing, or None if nothing
+        was popped.
+
+        With *first_group_only*, pop only the group holding the earliest
+        message (plus any invalid entries) and leave the rest in the inbox.
 
         Messages with a ``not_before`` field set to a future ISO-8601 timestamp
         are left in the inbox and silently skipped until that time arrives.
@@ -1658,16 +1746,22 @@ class InternalAgentSession:
                     except (ValueError, TypeError):
                         pass  # unparseable not_before → treat as immediately ready
                 ready.append(item)
+            tasks = [m for m in ready if _is_task(m)]
+            if first_group_only and tasks:
+                first = min(tasks, key=lambda m: str(m.get("timestamp") or ""))
+                later = [m for m in tasks if _group_key(m) != _group_key(first)]
+                ready = [m for m in ready if not any(m is x for x in later)]
+                deferred += later
             popped_holder["items"] = ready
             # Write deferred items back so they are retried on the next sweep.
             return deferred
 
         if not locked_json_rw(_rw, json_file=_inbox_path(self.name), default=[]):
-            return {}
+            return None
 
         popped = popped_holder["items"]
         if not popped:
-            return {}
+            return None
 
         valid: list[dict] = []
         seen_ids: set[str] = set()
@@ -1685,7 +1779,7 @@ class InternalAgentSession:
             # any caller (portal UI, scheduler, scripts) deliver either type
             # without a special-case path. Anything else (e.g. "event",
             # "agent_*" reply types, unknown) is still surfaced as an error.
-            if raw.get("type") not in ("message", "goal"):
+            if not _is_task(raw):
                 surface_error(
                     "internal_agent_chat",
                     "unsupported inbox type=" + str(raw.get("type")),
@@ -1733,8 +1827,7 @@ class InternalAgentSession:
 
         groups: dict = {}
         for m in valid:
-            key = m.get("reply_to") or "__none__"
-            groups.setdefault(key, []).append(m)
+            groups.setdefault(_group_key(m), []).append(m)
         return groups
 
     # ── one turn ───────────────────────────────────────────────
@@ -2249,6 +2342,13 @@ class InternalAgentSession:
             duration_ms=duration_ms,
             is_error=is_error,
         )
+        if is_error or runner_error is not None:
+            _notify_main_inbox_on_failure(
+                agent_name=self.name,
+                ids=ids,
+                prompt_snippet=prompt,
+                reason=runner_error or response_text,
+            )
 
         # If the SDK still raised after the retry loop exhausted (or the
         # error wasn't a retryable subprocess-death signature), reconnect

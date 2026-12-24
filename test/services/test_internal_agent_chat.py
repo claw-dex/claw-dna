@@ -3298,3 +3298,109 @@ def test_run_turn_timeout_keeps_partial_text(patch_iac_paths, monkeypatch):
     assert "timed out after 30s" in text
     assert "(partial output above)" in text
     assert recorded["is_error"] is True
+
+
+# ---------------------------------------------------------------------------
+# Tasks are not lost on errors or restarts
+# ---------------------------------------------------------------------------
+
+
+def _queue_session(iac, monkeypatch, run_turn):
+    monkeypatch.setattr(iac, "surface_error", lambda *a, **k: None)
+    sess = _make_dummy_session(iac)
+    sess._lock = threading.Lock()
+    sess._stop_event = threading.Event()
+    sess._sdk = object()
+    sess._reconnect_cooldown_until = 0.0
+    sess._run_turn_for_group = run_turn
+    _seed_inbox(
+        iac,
+        "planner",
+        [
+            {
+                "id": f"id-{n}",
+                "type": "message",
+                "content": f"task {n}",
+                "reply_to": f"r{n}",
+                "timestamp": f"2026-05-03T12:00:0{n}+00:00",
+            }
+            for n in (2, 1, 3)
+        ],
+    )
+    return sess
+
+
+def _left(iac):
+    return {m["id"] for m in json.loads(iac._inbox_path("planner").read_text())}
+
+
+def test_drain_runs_all_groups_in_order(patch_iac_paths, monkeypatch):
+    iac = patch_iac_paths
+    ran = []
+
+    async def _turn(reply_to, msgs):
+        assert iac._in_flight_path("planner").exists()
+        ran.append(msgs[0]["id"])
+
+    sess = _queue_session(iac, monkeypatch, _turn)
+    asyncio.run(sess._drain_and_process_all())
+    assert ran == ["id-1", "id-2", "id-3"]
+    assert _left(iac) == set()
+    assert not iac._in_flight_path("planner").exists()
+
+
+@pytest.mark.parametrize("cause", ["stop", "sdk_down"])
+def test_unstarted_tasks_stay_in_the_inbox(patch_iac_paths, monkeypatch, cause):
+    iac = patch_iac_paths
+
+    async def _turn(reply_to, msgs):
+        if cause == "stop":
+            sess._stop_event.set()
+        else:
+            sess._sdk = None
+
+    sess = _queue_session(iac, monkeypatch, _turn)
+    asyncio.run(sess._drain_and_process_all())
+    assert _left(iac) == {"id-2", "id-3"}
+
+
+def test_task_cut_off_by_a_restart_is_reported_once(patch_iac_paths, monkeypatch):
+    iac = patch_iac_paths
+
+    async def _turn(reply_to, msgs):
+        raise asyncio.CancelledError
+
+    sess = _queue_session(iac, monkeypatch, _turn)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sess._drain_and_process_all())
+
+    sess._report_interrupted_task()
+    sess._report_interrupted_task()
+    (note,) = json.loads(iac.INBOX_FILE.read_text())
+    assert note["failed_ids"] == ["id-1"]
+    assert "restarted" in note["content"]
+
+
+@pytest.mark.parametrize("runner_error, is_error", [("boom", False), (None, True)])
+def test_failed_turn_tells_the_main_agent(
+    patch_iac_paths, monkeypatch, runner_error, is_error
+):
+    iac = patch_iac_paths
+    sess = _make_dummy_session(iac)
+    sess._turn_timeout = 30
+    sess._session_id = "sid-1"
+
+    async def _invoke(prompt, ids):
+        return (runner_error, ["usage limit"], None, None, is_error, False, [])
+
+    async def _reconnect(reason):
+        return True
+
+    sess._invoke_sdk_once = _invoke
+    sess._reconnect_after_error = _reconnect
+    sess._append_user_record = lambda **kw: None
+    sess._append_assistant_record = lambda **kw: None
+    asyncio.run(sess._run_turn_for_group("r1", [{"id": "id-1", "content": "task"}]))
+    (note,) = json.loads(iac.INBOX_FILE.read_text())
+    assert note["failed_ids"] == ["id-1"]
+    assert (runner_error or "usage limit") in note["content"]
