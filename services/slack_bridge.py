@@ -1891,9 +1891,10 @@ def _format_outbox_msg(msg: dict) -> str:
 def _owner_channel(origin_map: dict, chat_ids: list[str]) -> str | None:
     """Resolve the owner's delivery channel for unaddressed messages.
 
-    Prefers a channel recorded with ``role == "owner"`` in the origin map
-    (set once the owner has messaged since this feature shipped); falls back
-    to the first authorized chat id (the owner's DM by auto-discovery order).
+    Prefers the latest DM recorded with ``role == "owner"`` in the origin map;
+    falls back to the first authorized chat id (the owner's DM by
+    auto-discovery order). Shared channels the owner has written in are never
+    used: unaddressed messages are private to the owner.
 
     *origin_map* must be a snapshot taken under ``ctx["lock"]`` — never the live
     ``ctx["state"]["origin_map"]`` dict, which the Socket Mode thread mutates
@@ -1901,8 +1902,9 @@ def _owner_channel(origin_map: dict, chat_ids: list[str]) -> str | None:
     """
     for entry in reversed(list(origin_map.values())):
         frm = (entry or {}).get("from") or {}
-        if frm.get("role") == "owner" and frm.get("channel"):
-            return frm["channel"]
+        channel = frm.get("channel") or ""
+        if frm.get("role") == "owner" and _is_dm_channel(channel, ""):
+            return channel
     return chat_ids[0] if chat_ids else None
 
 

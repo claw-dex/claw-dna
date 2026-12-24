@@ -2103,3 +2103,12 @@ def test_send_outbox_uses_recovered_thread_across_restarts(
 
     assert len(client.sent) == 1
     assert client.sent[0]["thread_ts"] == "1700000001.000000"
+
+
+def test_owner_channel_is_never_a_shared_channel():
+    import slack_bridge as sb
+
+    dm = {"from": {"role": "owner", "channel": "D1"}}
+    shared = {"from": {"role": "owner", "channel": "C1"}}
+    assert sb._owner_channel({"a": dm, "b": shared}, ["D0"]) == "D1"
+    assert sb._owner_channel({"b": shared}, ["D0"]) == "D0"
