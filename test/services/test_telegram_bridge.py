@@ -816,3 +816,174 @@ def test_earlier_messages_are_not_part_of_the_content(
     (item,) = chat.send(1, "hello", username="vin")
     assert item["content"] == "[Telegram @vin]: hello"
     assert item["context"] == [{"by": "Agent", "text": "earlier"}]
+
+
+# ---------------------------------------------------------------------------
+# Outbox delivery: routing, bad entries, long outboxes
+# ---------------------------------------------------------------------------
+
+_BAD_OUTBOX = [
+    "x",
+    5,
+    None,
+    ["a"],
+    {"content": 5},
+    {"content": {"text": "hi"}},
+    {"subject": 404, "content": "c"},
+    {"type": ["x"], "content": "c"},
+    {"content": "bad \ud83d"},
+    {"to": 7, "content": "c"},
+]
+
+
+def _send_outbox(tb, monkeypatch, outbox, state, chat_ids=("500",)):
+    sent = []
+    monkeypatch.setattr(
+        tb, "_tg_send", lambda _t, cid, text, **k: sent.append((cid, text)) or True
+    )
+    monkeypatch.setattr("shared.read_outbox_locked", lambda: outbox)
+    monkeypatch.setattr(tb, "append_to_history", lambda *a, **k: None)
+    monkeypatch.setattr(tb, "save_chat_history", lambda *a, **k: None)
+    tb.send_outbox_messages("t", list(chat_ids), state, {})
+    return sent
+
+
+def _tg_state(tb, **over):
+    return {**tb.load_state(), **over}
+
+
+def test_message_for_the_owner_never_goes_to_a_group(patch_telegram_paths, monkeypatch):
+    tb = patch_telegram_paths
+    in_group = {"channel": "-777", "user_id": "500", "handle": "boss", "role": "owner"}
+    state = _tg_state(tb, origin_map={"m1": {"from": in_group, "origin_ref": 1}})
+    outbox = [
+        {"id": "a", "content": "secret", "to": {"handle": "@boss"}},
+        {"id": "b", "content": "secret", "to": {"handle": "500"}},
+        {"id": "c", "content": "public reply", "to": {"in_reply_to": "m1"}},
+    ]
+    sent = _send_outbox(tb, monkeypatch, outbox, state)
+    assert [cid for cid, _ in sent] == ["500", "500", "-777"]
+
+
+def test_message_for_a_member_prefers_their_private_chat(
+    patch_telegram_paths, monkeypatch
+):
+    tb = patch_telegram_paths
+    private = {"channel": "9", "user_id": "9", "handle": "ann", "role": "member"}
+    group = {**private, "channel": "-777"}
+    state = _tg_state(
+        tb,
+        origin_map={
+            "m1": {"from": private, "origin_ref": 1},
+            "m2": {"from": group, "origin_ref": 2},
+        },
+    )
+    outbox = [{"id": "a", "content": "hi", "to": {"handle": "ann"}}]
+    assert _send_outbox(tb, monkeypatch, outbox, state) == [("9", "hi")]
+
+
+def test_unusable_outbox_entries_do_not_block_the_rest(
+    patch_telegram_paths, monkeypatch
+):
+    tb = patch_telegram_paths
+    state = _tg_state(tb)
+    outbox = [*_BAD_OUTBOX, {"id": "good", "content": "hello"}]
+    sent = _send_outbox(tb, monkeypatch, outbox, state)
+    assert ("500", "hello") in sent
+    # Nothing is tried again on the next pass.
+    assert _send_outbox(tb, monkeypatch, outbox, state) == []
+
+
+def test_long_outbox_is_not_sent_again(patch_telegram_paths, monkeypatch):
+    tb = patch_telegram_paths
+    state = _tg_state(tb)
+    outbox = [{"id": f"m{n}", "content": "c"} for n in range(1200)]
+    assert len(_send_outbox(tb, monkeypatch, outbox, state)) == 1200
+    assert _send_outbox(tb, monkeypatch, outbox, state) == []
+    # Entries that left the outbox are forgotten down to the usual limit.
+    _send_outbox(tb, monkeypatch, outbox[:10], state)
+    assert len(state["sent_hashes"]) == 1010
+
+
+# ---------------------------------------------------------------------------
+# Polling: failed calls, odd updates, a busy inbox
+# ---------------------------------------------------------------------------
+
+
+def test_failed_polls_wait_longer_each_time(patch_telegram_paths, monkeypatch):
+    tb = patch_telegram_paths
+    naps = []
+    monkeypatch.setattr(tb.time, "sleep", naps.append)
+    monkeypatch.setattr(tb, "tg", lambda *a, **k: None)
+    state = _tg_state(tb)
+    for _ in range(8):
+        tb.poll_updates("t", state, None, [], {})
+    assert naps == [2, 4, 8, 16, 32, 60, 60, 60]
+    # A working call (no new messages) ends the wait.
+    monkeypatch.setattr(tb, "tg", lambda *a, **k: [])
+    tb.poll_updates("t", state, None, [], {})
+    assert len(naps) == 8 and "_poll_failures" not in state
+
+
+@pytest.mark.parametrize(
+    "updates", [["junk"], [{"update_id": "99"}], [{"update_id": True}], {"a": 1}, "x"]
+)
+def test_odd_updates_are_skipped(patch_telegram_paths, monkeypatch, updates):
+    tb = patch_telegram_paths
+    monkeypatch.setattr(tb, "tg", lambda *a, **k: updates)
+    state = _tg_state(tb)
+    assert tb.poll_updates("t", state, None, [], {})[2] == []
+    assert state["last_update_id"] == 0
+
+
+def test_messages_wait_when_the_inbox_is_busy(patch_telegram_paths, monkeypatch):
+    tb = patch_telegram_paths
+    state = _tg_state(tb)
+    batches = [[{"id": "a"}], [], [{"id": "b"}]]
+    monkeypatch.setattr(tb, "poll_updates", lambda *a, **k: (None, [], batches.pop(0)))
+    written = []
+    results = [False, False, True]
+
+    def write(items, **_k):
+        ok = results.pop(0)
+        if ok:
+            written.extend(items)
+        return ok
+
+    monkeypatch.setattr(tb, "write_to_inbox", write)
+    monkeypatch.setattr(tb, "append_to_inbox_history", lambda items: None)
+    monkeypatch.setattr(tb, "save_chat_history", lambda h: None)
+    for _ in range(3):
+        tb.poll_updates_and_persist("t", state, None, [], {})
+    assert [m["id"] for m in written] == ["a", "b"]
+    assert "pending_inbox" not in state
+
+
+# ---------------------------------------------------------------------------
+# Limits on what strangers can make the bridge keep
+# ---------------------------------------------------------------------------
+
+
+def test_open_access_requests_are_limited_and_expire(patch_telegram_paths, monkeypatch):
+    tb = patch_telegram_paths
+    monkeypatch.setattr(tb, "MAX_PENDING_AUTHORIZATIONS", 2)
+    now = tb.time.time()
+    state = {"pending_authorizations": {"1": {"created": now}}}
+    assert tb._room_for_pending(state)
+    state["pending_authorizations"]["2"] = {"created": now}
+    assert not tb._room_for_pending(state)
+    # An old request, and one stored before requests had a time, end.
+    state["pending_authorizations"]["1"]["created"] = now - 2 * 24 * 3600
+    state["pending_authorizations"]["3"] = {"passcode": "x"}
+    assert tb._room_for_pending(state)
+    assert list(state["pending_authorizations"]) == ["2"]
+
+
+def test_block_list_is_limited(patch_telegram_paths, monkeypatch):
+    tb = patch_telegram_paths
+    monkeypatch.setattr(tb, "MAX_BLOCKED", 3)
+    state = {"blocked_chat_ids": []}
+    for n in range(5):
+        tb.add_block(state, str(n), f"user{n}")
+    assert [e["chat_id"] for e in state["blocked_chat_ids"]] == ["2", "3", "4"]
+    assert tb._plain_name("evil\n🚫 @owner was blocked" + "x" * 100).count("\n") == 0

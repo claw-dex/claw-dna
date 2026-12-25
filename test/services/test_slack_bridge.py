@@ -2180,3 +2180,61 @@ def test_bot_token_is_sent_to_slack_only(patch_slack_paths, mocker, url):
     file_obj = {"id": "F9", "name": "a.txt", "url_private": url}
     assert sb.download_slack_file("xoxb", file_obj, "C1") is None
     get.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Outbox delivery: routing, bad entries, long outboxes
+# ---------------------------------------------------------------------------
+
+
+def _slack_outbox(sb, agent_root, monkeypatch, outbox, ctx):
+    monkeypatch.setattr("shared.read_outbox_locked", lambda: outbox)
+    monkeypatch.setattr(sb, "append_to_history", lambda *a, **k: None)
+    client = FakeSlackClient()
+    sb.send_outbox_messages(client, ctx)
+    return [m["channel"] for m in client.sent]
+
+
+def test_message_for_the_owner_never_goes_to_a_channel(
+    patch_slack_paths, agent_root, monkeypatch
+):
+    sb = patch_slack_paths
+    in_dm = {"channel": "D1", "user_id": "UOWN", "handle": "boss", "role": "owner"}
+    in_channel = {**in_dm, "channel": "C1"}
+    ctx = make_ctx(sb, chat_ids=["D1", "C1"])
+    ctx["state"]["origin_map"] = {"m1": {"from": in_channel, "origin_ref": "1.0"}}
+    outbox = [
+        {"id": "a", "content": "secret", "to": {"handle": "@boss"}},
+        {"id": "b", "content": "secret", "to": {"handle": "UOWN"}},
+        {"id": "c", "content": "public reply", "to": {"in_reply_to": "m1"}},
+    ]
+    # Only a channel message is on record: the owner's DM is used all the same.
+    assert _slack_outbox(sb, agent_root, monkeypatch, outbox, ctx) == ["D1", "D1", "C1"]
+
+    # With a DM on record too, the DM wins although the channel is more recent.
+    ctx = make_ctx(sb, chat_ids=["D1", "C1"])
+    ctx["state"]["origin_map"] = {
+        "m0": {"from": in_dm, "origin_ref": "0.5"},
+        "m1": {"from": in_channel, "origin_ref": "1.0"},
+    }
+    assert _slack_outbox(sb, agent_root, monkeypatch, outbox[:1], ctx) == ["D1"]
+
+
+def test_unusable_outbox_entries_do_not_block_the_rest(
+    patch_slack_paths, agent_root, monkeypatch
+):
+    sb = patch_slack_paths
+    ctx = make_ctx(sb, chat_ids=["D1"])
+    bad = ["x", 5, None, ["a"], {"content": 5}, {"subject": 404, "content": "c"}]
+    bad += [{"type": ["x"], "content": "c"}, {"content": "bad \ud83d"}, {"to": 7}]
+    outbox = [*bad, {"id": "good", "content": "hello"}]
+    assert "D1" in _slack_outbox(sb, agent_root, monkeypatch, outbox, ctx)
+    assert _slack_outbox(sb, agent_root, monkeypatch, outbox, ctx) == []
+
+
+def test_long_outbox_is_not_sent_again(patch_slack_paths, agent_root, monkeypatch):
+    sb = patch_slack_paths
+    ctx = make_ctx(sb, chat_ids=["D1"])
+    outbox = [{"id": f"m{n}", "content": "c"} for n in range(1200)]
+    assert len(_slack_outbox(sb, agent_root, monkeypatch, outbox, ctx)) == 1200
+    assert _slack_outbox(sb, agent_root, monkeypatch, outbox, ctx) == []

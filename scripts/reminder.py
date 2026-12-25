@@ -327,6 +327,24 @@ def main():
 # --- Public API (for direct import by services) ---
 
 
+# Reminders that chat members may have waiting at one time, all members
+# together: each one that fires becomes a message in the agent's inbox.
+MAX_MEMBER_REMINDERS = 50
+
+
+def _open_reminders_by_others(tasks: list) -> int:
+    """Enabled reminders that were not made by the owner."""
+    return sum(
+        1
+        for t in tasks
+        if isinstance(t, dict)
+        and t.get("source") == "reminder"
+        and t.get("enabled")
+        and isinstance(t.get("created_by"), dict)
+        and t["created_by"].get("role") != "owner"
+    )
+
+
 def add_reminder(
     text: str,
     *,
@@ -382,6 +400,9 @@ def add_reminder(
 
         with _tasks_lock():
             tasks = _load_tasks()
+            by_member = created_by is not None and created_by.get("role") != "owner"
+            if by_member and _open_reminders_by_others(tasks) >= MAX_MEMBER_REMINDERS:
+                return None
             tasks.append(task)
             write_atomic(TASKS_PATH, tasks)
         return rid

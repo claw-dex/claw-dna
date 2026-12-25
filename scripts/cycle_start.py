@@ -753,15 +753,32 @@ def _check_constitution() -> list:
 # ── Long-Term Memory (LanceDB) ────────────────────────────────────────────────
 
 
+def _is_outside_message(m: dict) -> bool:
+    """True for inbox messages written by outsiders (same rule as heartbeat.sh)."""
+    sender = m.get("from") if isinstance(m.get("from"), dict) else {}
+    outside = ("webhook", "external_agent")
+    return (
+        sender.get("transport") == "webhook"
+        or sender.get("source") == "external_agent"
+        or m.get("source") in outside
+    )
+
+
 def _build_recall_queries(inbox, goals) -> list:
     """Build an ordered, deduped list of recall queries.
 
     One query per inbox message, plus one for the most recent in-progress or
     pending goal. Each is stripped, capped at 500 chars, and deduped by string.
+
+    Messages from public webhooks and external agents make no query: the list
+    of recalled memories is short, and outsiders must not be able to fill it
+    or choose what the agent is reminded of.
     """
     queries: list = []
     if isinstance(inbox, list):
         for m in inbox:
+            if not isinstance(m, dict) or _is_outside_message(m):
+                continue
             text = str(m.get("content", "") or "").strip()
             if text:
                 queries.append(text[:500])

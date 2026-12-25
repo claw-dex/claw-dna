@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import envelope as e
 
 # ---------------------------------------------------------------------------
@@ -217,3 +219,30 @@ def test_sanitize_origin_map_drops_malformed():
 def test_sanitize_origin_map_non_dict():
     assert e.sanitize_origin_map("nope") == {}
     assert e.sanitize_origin_map(None) == {}
+
+
+def test_resolve_handle_prefers_a_private_chat():
+    store = {}
+    private = {"handle": "ann", "user_id": "5", "channel": "5"}
+    group = {"handle": "ann", "user_id": "5", "channel": "-9"}
+    e.record_origin(store, msg_id="a", from_obj=private)
+    e.record_origin(store, msg_id="b", from_obj=group)
+    is_private = lambda f: f["channel"] == f["user_id"]
+    assert e.resolve_handle(store, "@ann") == group
+    assert e.resolve_handle(store, "@ann", is_private) == private
+    # Only group messages known: the group is still better than nothing.
+    assert e.resolve_handle({"b": store["b"]}, "ann", is_private) == group
+
+
+@pytest.mark.parametrize(
+    "entry", ["x", 5, None, ["a"], {"content": "bad \ud83d"}, {"id": {"a": 1}}]
+)
+def test_outbox_key_never_raises(entry):
+    assert e.outbox_key(entry) == e.outbox_key(entry)
+
+
+def test_sent_keys_of_waiting_entries_are_never_forgotten(monkeypatch):
+    monkeypatch.setattr(e, "SENT_KEYS_KEPT", 2)
+    outbox = [{"id": "a"}, {"id": "b"}]
+    sent = ["id:a", "id:gone", "id:b", "id:x", "id:y"]
+    assert e.trim_sent_keys(sent, outbox) == ["id:a", "id:b", "id:x", "id:y"]

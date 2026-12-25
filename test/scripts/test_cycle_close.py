@@ -554,3 +554,32 @@ def test_archive_inbox_ignores_snapshot_of_another_cycle(patched):
     _setup_inbox(patched, [old, new], [], cycle=6)
     assert cc._archive_inbox("2026-04-01T00:00:10+00:00", cycle_number=7) == 1
     assert _ids(cc.INBOX_FILE) == ["new"]
+
+
+@pytest.mark.parametrize("bad", ["{not json", '{"a": 1}'])
+def test_archive_inbox_keeps_messages_when_history_is_unreadable(patched, bad):
+    msg = {"id": "m1", "received_at": "2026-04-01T00:00:00+00:00"}
+    _setup_inbox(patched, [msg], [msg])
+    cc.INBOX_HISTORY_FILE.write_text(bad)
+    buffer = []
+    assert cc._archive_inbox(None, buffer, cycle_number=7) == 1
+    assert _ids(cc.INBOX_HISTORY_FILE) == ["m1"]
+    # The unreadable file is kept under another name.
+    kept = list(cc.INBOX_HISTORY_FILE.parent.glob("inbox_history.unreadable-*.json"))
+    assert len(kept) == 1 and kept[0].read_text() == bad
+
+
+def test_inbox_history_is_trimmed(monkeypatch):
+    monkeypatch.setattr(cc, "MAX_HISTORY_WEBHOOK_EVENTS", 2)
+    monkeypatch.setattr(cc, "MAX_HISTORY_MESSAGES", 3)
+    hook = lambda n: {"id": f"w{n}", "from": {"transport": "webhook"}}
+    mine = lambda n: {"id": f"m{n}", "from": {"source": "telegram"}}
+    history = [hook(1), mine(1), hook(2), mine(2), hook(3), mine(3), mine(4), "x"]
+    kept = cc._trim_inbox_history(history)
+    assert [e["id"] if isinstance(e, dict) else e for e in kept] == [
+        "w2",
+        "w3",
+        "m3",
+        "m4",
+        "x",
+    ]

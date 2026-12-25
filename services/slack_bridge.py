@@ -71,6 +71,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
+from logging.handlers import RotatingFileHandler
 
 from envelope import (
     context_entry,
@@ -78,11 +79,14 @@ from envelope import (
     ensure_id,
     make_from,
     msg_hash,
+    outbox_key,
+    outbox_text,
     record_origin,
     reply_target,
     resolve_handle,
     resolve_origin,
     sanitize_origin_map,
+    trim_sent_keys,
 )
 from shared import append_to_history, atomic_write_json, write_to_inbox
 
@@ -120,7 +124,7 @@ def _setup_logging():
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         handlers=[
-            logging.FileHandler(LOG_FILE),
+            RotatingFileHandler(LOG_FILE, maxBytes=20_000_000, backupCount=2),
             logging.StreamHandler(sys.stdout),
         ],
     )
@@ -1638,7 +1642,8 @@ def _ingest_message(
             inbox_item["context"] = context
 
         # processed_keys drops redeliveries; equal texts are separate messages.
-        if write_to_inbox([inbox_item], dedup=False):
+        # Slack does not send an event again, so a busy inbox gets more tries.
+        if any(write_to_inbox([inbox_item], dedup=False) for _ in range(3)):
             append_to_history([inbox_item], INBOX_HISTORY_FILE)
             append_chat_message(chat_history, channel, "user", text or "(media)")
             # Record id -> origin so an outbox `in_reply_to` resolves back to
@@ -1660,8 +1665,7 @@ def _ingest_message(
                 + (f" (+{len(attachments)} attachment(s))" if attachments else "")
             )
             return True
-        # Do NOT mark processed — leave the event eligible for retry.
-        log.error("Inbox write failed — not marking processed, will retry")
+        log.error("Inbox write failed after 3 tries: the message is lost")
         return False
 
 
@@ -1858,8 +1862,9 @@ def _mentions_owner(raw_text: str, ctx: dict) -> bool:
 def _format_outbox_msg(msg: dict) -> str:
     """Convert an outbox dict to a readable Slack mrkdwn message."""
     msg_type = msg.get("type", "")
-    subject = msg.get("subject", "")
-    content = msg.get("content", "")
+    msg_type = msg_type if isinstance(msg_type, str) else ""
+    subject = outbox_text(msg.get("subject"))
+    content = outbox_text(msg.get("content"))
 
     lines = []
     type_badges = {
@@ -1897,18 +1902,29 @@ def _owner_channel(origin_map: dict, chat_ids: list[str]) -> str | None:
     return chat_ids[0] if chat_ids else None
 
 
-def _resolve_recipient(origin_map: dict, target: str):
+def _is_private_chat(from_obj: dict) -> bool:
+    """True if a recorded sender wrote in a direct message."""
+    return _is_dm_channel(str((from_obj or {}).get("channel") or ""), "")
+
+
+def _resolve_recipient(origin_map: dict, target: str, owner_channel=None):
     """Resolve an outbox target (``in_reply_to`` id or ``to`` handle).
 
     Returns ``(channel, thread_ts)`` for delivery, or ``None`` when this bridge
     cannot resolve it (the message belongs to another transport → caller skips
     without marking it sent).
+
+    A message addressed to a person by handle goes to their direct message
+    when one is known, and for the owner always (*owner_channel*): it is not
+    meant for a channel they happened to write in last.
     """
     resolved = resolve_origin(origin_map, target)
     if resolved is None:
-        frm = resolve_handle(origin_map, target)
+        frm = resolve_handle(origin_map, target, _is_private_chat)
         if frm is None:
             return None
+        if frm.get("role") == "owner" and not _is_private_chat(frm) and owner_channel:
+            frm = {**frm, "channel": owner_channel}
         resolved = (frm, None)
     from_obj, origin_ref = resolved
     channel = (from_obj or {}).get("channel")
@@ -1954,30 +1970,40 @@ def send_outbox_messages(client, ctx: dict) -> None:
 
     # Send outside the lock.
     results: list[tuple[dict, str, list[str], str]] = []
+    unusable: list[str] = []
     for msg in outbox:
-        key = dedup_key(msg)
+        key = outbox_key(msg)
         if key in already_sent:
             continue
 
-        # Recipient from the structured `to` (to.in_reply_to / to.handle), with
-        # legacy fallback to top-level in_reply_to or a bare-string `to`.
-        target = reply_target(msg)
-        if target:
-            recipient = _resolve_recipient(origin_map, str(target))
-            if recipient is None:
-                # Case 2: addressed to another transport — leave for that
-                # bridge; do NOT mark sent.
-                continue
-            destination, thread_ts = recipient
-        elif unaddressed_channel:
-            # Case 3: unaddressed → owner (or configured redirect channel),
-            # threaded under that channel's current outbox root if any.
-            destination = unaddressed_channel
-            thread_ts = outbox_threads.get(destination)
-        else:
-            continue  # no owner channel known yet
+        try:
+            if not isinstance(msg, dict):
+                raise TypeError("not an object")
+            # Recipient from the structured `to` (to.in_reply_to / to.handle),
+            # with legacy fallback to top-level in_reply_to or a bare-string `to`.
+            target = reply_target(msg)
+            if target:
+                recipient = _resolve_recipient(origin_map, str(target), owner_channel)
+                if recipient is None:
+                    # Case 2: addressed to another transport — leave for that
+                    # bridge; do NOT mark sent.
+                    continue
+                destination, thread_ts = recipient
+            elif unaddressed_channel:
+                # Case 3: unaddressed → owner (or configured redirect channel),
+                # threaded under that channel's current outbox root if any.
+                destination = unaddressed_channel
+                thread_ts = outbox_threads.get(destination)
+            else:
+                continue  # no owner channel known yet
 
-        text = _format_outbox_msg(msg)
+            text = _format_outbox_msg(msg)
+        except Exception as e:
+            # One entry that cannot be read must not hold back the others.
+            log.error(f"Skipped an unusable outbox entry: {type(e).__name__}")
+            already_sent.add(key)
+            unusable.append(key)
+            continue
         resp = slack_send(client, destination, text, thread_ts=thread_ts)
         if resp:
             results.append((msg, key, [destination], text))
@@ -1986,20 +2012,25 @@ def send_outbox_messages(client, ctx: dict) -> None:
                 f"{msg.get('subject', text[:60])!r}"
             )
 
-    if not results:
+    if not results and not unusable:
         return
 
     with lock:
         state = ctx["state"]
         chat_history = ctx["chat_history"]
+        state["sent_hashes"].extend(
+            k for k in unusable if k not in state["sent_hashes"]
+        )
         for msg, key, succeeded, text in results:
             if key in state["sent_hashes"]:
                 continue  # another path recorded it while we were sending
             state["sent_hashes"].append(key)
             for cid in succeeded:
                 append_chat_message(chat_history, cid, "bot", text)
-        state["sent_hashes"] = state["sent_hashes"][-1000:]
-        append_to_history([r[0] for r in results], OUTBOX_HISTORY_FILE)
+        # Bounded, but never forgets an entry that is still in the outbox.
+        state["sent_hashes"] = trim_sent_keys(state["sent_hashes"], outbox)
+        if results:
+            append_to_history([r[0] for r in results], OUTBOX_HISTORY_FILE)
         save_chat_history(chat_history)
         save_state(state)
 

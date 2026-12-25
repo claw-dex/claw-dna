@@ -225,8 +225,9 @@ def msg_hash(msg: dict) -> str:
     Canonical implementation shared by every bridge (previously duplicated in
     slack_bridge / telegram_bridge).
     """
-    key = json.dumps(msg, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(key.encode()).hexdigest()[:16]
+    key = json.dumps(msg, sort_keys=True, ensure_ascii=False, default=str)
+    # backslashreplace: text that is not valid UTF-8 must not stop the bridge.
+    return hashlib.sha256(key.encode("utf-8", "backslashreplace")).hexdigest()[:16]
 
 
 def dedup_key(msg: dict) -> str:
@@ -240,6 +241,44 @@ def dedup_key(msg: dict) -> str:
     if mid:
         return f"id:{mid}"
     return msg_hash(msg)
+
+
+def outbox_key(msg) -> str:
+    """``dedup_key`` for any outbox entry, also one that is not a usable dict.
+
+    Never raises: one bad entry must not stop the messages after it.
+    """
+    try:
+        return dedup_key(msg)
+    except Exception:
+        return (
+            "bad:"
+            + hashlib.sha256(repr(msg).encode("utf-8", "replace")).hexdigest()[:16]
+        )
+
+
+def outbox_text(value) -> str:
+    """An outbox field as text, whatever type the writer used."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        return str(value)
+
+
+# Sent keys remembered beyond the entries still in the outbox.
+SENT_KEYS_KEPT = 1000
+
+
+def trim_sent_keys(sent: list, outbox: list) -> list:
+    """The newest ``SENT_KEYS_KEPT`` sent keys, plus every key whose entry is
+    still in the outbox: forgetting one of those would send it again."""
+    current = {outbox_key(m) for m in outbox}
+    cut = len(sent) - SENT_KEYS_KEPT
+    return [k for i, k in enumerate(sent) if i >= cut or k in current]
 
 
 # ---------------------------------------------------------------------------
@@ -285,18 +324,23 @@ def resolve_origin(store: dict, msg_id: str):
     return entry.get("from") or {}, entry.get("origin_ref")
 
 
-def resolve_handle(store: dict, handle: str):
+def resolve_handle(store: dict, handle: str, is_private=None):
     """Resolve a friendly ``handle`` (or user_id) -> most-recent ``from_obj``.
 
     Powers the optional ``to: "@vincent"`` unprompted-send path. Matches on
     ``handle`` first, then ``user_id``. Returns the most recently recorded
     match, or ``None``.
+
+    *is_private* tells whether a ``from_obj`` came from a private chat. With
+    it, the person's most recent private chat wins over a group they wrote in
+    later: a message addressed to one person is not meant for a whole group.
     """
     if not handle:
         return None
     needle = str(handle).lstrip("@").strip().lower()
     if not needle:
         return None
+    fallback = None
     # Iterate most-recent first (dict preserves insertion order).
     for entry in reversed(list(store.values())):
         if not isinstance(entry, dict):
@@ -305,8 +349,10 @@ def resolve_handle(store: dict, handle: str):
         h = str(frm.get("handle") or "").lstrip("@").strip().lower()
         uid = str(frm.get("user_id") or "").strip().lower()
         if needle in (h, uid):
-            return frm
-    return None
+            if is_private is None or is_private(frm):
+                return frm
+            fallback = fallback or frm
+    return fallback
 
 
 def sanitize_origin_map(value) -> dict:

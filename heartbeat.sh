@@ -230,8 +230,14 @@ select_prompt() {
 
     # 4. User command waiting in inbox or active goal in progress
     #    (checked before starvation guard so active work always takes priority)
+    #    Public webhook events do not count here: anyone can send them, and one
+    #    per heartbeat would keep the idle prompt from ever running. They are
+    #    handled in step 5b.
     local inbox_size
-    inbox_size=$(jq 'length' /agent/messages/inbox.json 2>/dev/null || echo 0)
+    inbox_size=$(jq '[.[] | select(
+            ((.from | if type == "object" then . else {} end).transport == "webhook"
+             or .source == "webhook") | not)] | length' \
+        /agent/messages/inbox.json 2>/dev/null || echo 0)
     if [ "$inbox_size" -gt 0 ]; then
         echo "goal"
         return
@@ -266,6 +272,14 @@ select_prompt() {
     local gap=$(( current_cycle - cycles_since_idle ))
     if [ "$gap" -ge 5 ]; then
         echo "$IDLE_MODE"
+        return
+    fi
+
+    # 5b. Only webhook events are waiting: look at them now.
+    local waiting_events
+    waiting_events=$(jq 'length' /agent/messages/inbox.json 2>/dev/null || echo 0)
+    if [ "$waiting_events" -gt 0 ]; then
+        echo "goal"
         return
     fi
 

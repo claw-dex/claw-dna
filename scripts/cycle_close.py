@@ -230,6 +230,34 @@ def _load_inbox_snapshot(cycle_number: int | None) -> list | None:
     return data if isinstance(data, list) else None
 
 
+# inbox_history.json is read whole by several scripts and the portal, so it has
+# a size limit. Anyone can send webhook events (they are never used as
+# memories); far fewer of those are kept.
+MAX_HISTORY_WEBHOOK_EVENTS = 500
+MAX_HISTORY_MESSAGES = 10_000
+
+
+def _is_webhook_event(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    sender = entry.get("from")
+    transport = sender.get("transport") if isinstance(sender, dict) else None
+    return "webhook" in (transport, entry.get("source"))
+
+
+def _trim_inbox_history(history: list) -> list:
+    """The newest entries of *history*, oldest dropped, order kept."""
+    room = {True: MAX_HISTORY_WEBHOOK_EVENTS, False: MAX_HISTORY_MESSAGES}
+    kept = []
+    for entry in reversed(history):
+        kind = _is_webhook_event(entry)
+        if room[kind] > 0:
+            room[kind] -= 1
+            kept.append(entry)
+    kept.reverse()
+    return kept
+
+
 def _archive_inbox(
     cycle_start_ts=None,
     ingest_buffer: list = None,
@@ -326,19 +354,30 @@ def _archive_inbox(
     history = []
     if history_path.exists():
         try:
-            loaded = json.loads(history_path.read_text())
-        except Exception as e:
-            print(f"  ⚠ inbox archive — failed to read inbox_history.json: {e}")
-            return -1
-        if not isinstance(loaded, list):
-            print(
-                "  ⚠ inbox archive — inbox_history.json is not a list; aborting to avoid overwriting"
+            history = json.loads(history_path.read_text())
+            if not isinstance(history, list):
+                raise ValueError("not a list")
+        except Exception as e:  # also MemoryError: a file too large to load
+            # The messages are already out of the inbox: they must still reach
+            # the history and long-term memory. Keep the bad file for a look
+            # and start a new one.
+            aside = history_path.with_name(
+                "inbox_history.unreadable-"
+                + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                + ".json"
             )
-            return -1
-        history = loaded
+            print(
+                f"  ⚠ inbox archive — inbox_history.json unreadable ({type(e).__name__}); "
+                f"moved to {aside.name}, starting a new history"
+            )
+            history = []
+            try:
+                history_path.rename(aside)
+            except OSError as rename_error:
+                print(f"  ⚠ inbox archive — could not move it aside: {rename_error}")
 
     history.extend(to_archive)
-    write_atomic(history_path, history)
+    write_atomic(history_path, _trim_inbox_history(history))
 
     # Buffer the archived items for the single end-of-cycle long-term-memory write.
     # If no buffer is provided, fall through silently — main() owns the flush.

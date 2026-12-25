@@ -31,11 +31,11 @@ def _run(tmp_path, script: str) -> str:
     return result.stdout.strip()
 
 
-def _select(tmp_path, cycles, *, mode="evolve", current=20) -> str:
+def _select(tmp_path, cycles, *, mode="evolve", current=20, inbox=()) -> str:
     memory = tmp_path / "memory"
     memory.mkdir(exist_ok=True)
     (tmp_path / "messages").mkdir(exist_ok=True)
-    (tmp_path / "messages" / "inbox.json").write_text("[]")
+    (tmp_path / "messages" / "inbox.json").write_text(json.dumps(list(inbox)))
     (memory / "goal.json").write_text("[]")
     (memory / "server_errors.json").write_text("[]")
     (memory / "state.json").write_text(json.dumps({"cycle_number": current}))
@@ -237,3 +237,20 @@ echo RUNS
     )
     assert ("RUNS" in out) == runs
     assert lock.exists() == runs
+
+
+_WEBHOOK = {"type": "event", "from": {"transport": "webhook", "source": "x"}}
+_OWNER = {"type": "message", "from": {"source": "telegram", "role": "owner"}}
+
+
+def test_webhook_events_cannot_starve_the_idle_prompt(tmp_path):
+    # No evolve cycle in the last 5: it is due, whatever strangers send.
+    busy = [_new(n, "goal") for n in range(14, 21)]
+    assert _select(tmp_path, busy, inbox=[_WEBHOOK]) == "evolve"
+    assert _select(tmp_path, busy, inbox=[_WEBHOOK, _OWNER]) == "goal"
+
+
+def test_webhook_events_are_still_looked_at(tmp_path):
+    recent = [_new(18, "evolve"), _new(19, "evolve"), _new(20, "evolve")]
+    assert _select(tmp_path, recent) == "skip"
+    assert _select(tmp_path, recent, inbox=[_WEBHOOK]) == "goal"

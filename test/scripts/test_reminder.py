@@ -233,3 +233,15 @@ def test_member_reminder_is_stored_as_the_member(patched):
     assert a["created_by"] == {"role": "member", "handle": "bob"}
     assert b["created_by"] == {"role": "member"}
     assert "created_by" not in c
+
+
+def test_members_cannot_pile_up_reminders(patched, monkeypatch):
+    scheduler.TASKS_PATH.write_text("[]")
+    monkeypatch.setattr(reminder, "MAX_MEMBER_REMINDERS", 2)
+    member = {"role": "member", "handle": "bob"}
+    assert reminder.add_reminder("a", in_="1h", created_by=member)
+    assert reminder.add_reminder("b", in_="1h", created_by=member)
+    assert reminder.add_reminder("c", in_="1h", created_by=member) is None
+    # The owner is not limited, with or without the role given.
+    assert reminder.add_reminder("d", in_="1h", created_by={"role": "owner"})
+    assert reminder.add_reminder("e", in_="1h")

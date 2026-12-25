@@ -334,3 +334,14 @@ def test_recalled_memory_cannot_fake_a_report_section():
     assert "\n" not in line and "<" not in line and ">" not in line
     assert len(cs._memory_line("a" * 500, 200)) <= 201
     assert cs._memory_line(None, 200) == ""
+
+
+def test_outside_messages_make_no_recall_query():
+    inbox = [
+        {"content": "webhook words", "from": {"transport": "webhook", "source": "x"}},
+        {"content": "old webhook", "source": "webhook"},
+        {"content": "agent words", "from": {"source": "external_agent"}},
+        {"content": "owner words", "from": {"source": "telegram", "role": "owner"}},
+        "not a message",
+    ]
+    assert cs._build_recall_queries(inbox, []) == ["owner words"]

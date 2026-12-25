@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
+from logging.handlers import RotatingFileHandler
 
 from envelope import (
     context_entry,
@@ -47,11 +48,14 @@ from envelope import (
     ensure_id,
     make_from,
     msg_hash,
+    outbox_key,
+    outbox_text,
     record_origin,
     reply_target,
     resolve_handle,
     resolve_origin,
     sanitize_origin_map,
+    trim_sent_keys,
 )
 from shared import (
     append_to_history,
@@ -100,7 +104,7 @@ def _setup_logging():
     logging.basicConfig(
         level=logging.INFO,
         handlers=[
-            logging.FileHandler(LOG_FILE),
+            RotatingFileHandler(LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=2),
             logging.StreamHandler(sys.stdout),
         ],
     )
@@ -151,6 +155,14 @@ POLL_TIMEOUT = 25  # Telegram long-poll timeout (seconds)
 SEND_TIMEOUT = 10  # HTTP timeout for non-polling API calls (sendMessage etc.)
 OUTBOX_INTERVAL = 60  # How often to check outbox (seconds)
 MAX_PASSCODE_ATTEMPTS = 5  # Max wrong passcode tries before permanent block
+# Anyone on Telegram can write to the bot, so what strangers can make it store
+# or send is limited.
+MAX_PENDING_AUTHORIZATIONS = 20  # open passcode requests at one time
+PENDING_AUTHORIZATION_SECONDS = 24 * 3600  # an unanswered request ends
+MAX_BLOCKED = 1000  # oldest entries are dropped beyond this
+MAX_PENDING_INBOX = 200  # messages kept for a retry when the inbox is busy
+MAX_POLL_BACKOFF = 60  # seconds between polls while Telegram keeps failing
+LOG_MAX_BYTES = 20_000_000  # keep this file and 2 older
 STATE_JSON = BASE / "memory" / "state.json"
 MEDIA_DIR = BASE / "workspace" / "telegram"
 TELEGRAM_FILE_API = "https://api.telegram.org/file/bot{token}/{file_path}"
@@ -385,6 +397,26 @@ def add_block(state: dict, chat_id: str, username: str = "") -> None:
     state["blocked_chat_ids"].append(
         {"chat_id": chat_id, "username": username.lstrip("@")}
     )
+    state["blocked_chat_ids"] = state["blocked_chat_ids"][-MAX_BLOCKED:]
+
+
+def _plain_name(name) -> str:
+    """A sender's name on one line: it is shown inside the bot's own notices."""
+    return " ".join(str(name or "").split())[:64]
+
+
+def _room_for_pending(state: dict) -> bool:
+    """Drop passcode requests nobody answered; True if a new one may start."""
+    now = time.time()
+    pending = state.setdefault("pending_authorizations", {})
+    for chat_id in [
+        c
+        for c, p in pending.items()
+        if not isinstance(p, dict)
+        or now - (p.get("created") or 0) > PENDING_AUTHORIZATION_SECONDS
+    ]:
+        del pending[chat_id]
+    return len(pending) < MAX_PENDING_AUTHORIZATIONS
 
 
 def _remove_block_by_chat_id(state: dict, chat_id: str) -> bool:
@@ -1907,13 +1939,20 @@ def poll_updates(
         timeout=POLL_TIMEOUT,
         limit=100,
     )
-    if not updates:
+    if updates is None:
+        # The call failed (bad token, outage, second bot instance): wait longer
+        # each time, or the loop would call Telegram and log without a pause.
+        failures = state["_poll_failures"] = state.get("_poll_failures", 0) + 1
+        time.sleep(min(2 ** min(failures, 6), MAX_POLL_BACKOFF))
+        return owner_username, chat_ids, []
+    state.pop("_poll_failures", None)
+    if not isinstance(updates, list):
         return owner_username, chat_ids, []
 
     inbox_items = []
     for update in updates:
-        uid = update.get("update_id")
-        if uid is None:
+        uid = update.get("update_id") if isinstance(update, dict) else None
+        if isinstance(uid, bool) or not isinstance(uid, int):
             log.warning(
                 f"Skipping malformed update (no update_id): {str(update)[:200]}"
             )
@@ -2135,7 +2174,7 @@ def poll_updates(
 
                     if pending["attempts"] >= MAX_PASSCODE_ATTEMPTS:
                         # 5th wrong attempt → permanently block
-                        blocked_user = pending.get("from_user", from_user)
+                        blocked_user = _plain_name(pending.get("from_user", from_user))
                         del state["pending_authorizations"][from_chat]
                         add_block(state, from_chat, blocked_user)
                         log.warning(
@@ -2190,12 +2229,22 @@ def poll_updates(
                         chat_id=from_chat,
                         text="Sorry, I can't verify you right now. Please try again later.",
                     )
+                elif not _room_for_pending(state):
+                    # Each request sends the owner a message: no more for now.
+                    log.warning(f"Too many open access requests: ignored {from_chat}")
+                    tg(
+                        token,
+                        "sendMessage",
+                        chat_id=from_chat,
+                        text="Sorry, I can't verify you right now. Please try again later.",
+                    )
                 else:
                     passcode = generate_passcode()
                     state["pending_authorizations"][from_chat] = {
                         "passcode": passcode,
                         "attempts": 0,
                         "from_user": from_user,
+                        "created": time.time(),
                     }
                     owner_chat_id = chat_ids[0]
                     log.info(
@@ -2269,14 +2318,20 @@ def poll_updates_and_persist(
     owner_username, chat_ids, items = poll_updates(
         token, state, owner_username, chat_ids, chat_history, bot_username
     )
+    # Telegram never sends an update twice once it is confirmed, so messages
+    # that could not be written are kept here and tried again on the next pass.
+    waiting = state.get("pending_inbox")
+    items = (waiting if isinstance(waiting, list) else []) + items
     if items:
         # Telegram delivers each update once; equal texts are separate messages.
         if write_to_inbox(items, dedup=False):
+            state.pop("pending_inbox", None)
             append_to_inbox_history(items)
             save_chat_history(chat_history)
         else:
+            state["pending_inbox"] = items[-MAX_PENDING_INBOX:]
             log.error(
-                f"Inbox write failed for {len(items)} item(s) — skipping history/chat save to allow retry"
+                f"Inbox write failed for {len(items)} item(s): kept for the next try"
             )
     return owner_username, chat_ids
 
@@ -2344,32 +2399,47 @@ def send_outbox_messages(
     sent_count = 0
     sent_history_batch: list[dict] = []
     for msg in outbox:
-        key = dedup_key(msg)
+        key = outbox_key(msg)
         if key in state["sent_hashes"]:
             continue  # already sent
 
-        # Recipient from the structured `to` (to.in_reply_to / to.handle), with
-        # legacy fallback to top-level in_reply_to or a bare-string `to`.
-        target = reply_target(msg)
-        reply_to = None
-        if target:
-            resolved = resolve_origin(origin_map, str(target))
-            if resolved is None:
-                frm = resolve_handle(origin_map, str(target))
-                if frm is None:
-                    continue  # case 2: another transport — do NOT mark sent
-                resolved = (frm, None)
-            from_obj, origin_ref = resolved
-            destination = (from_obj or {}).get("channel")
-            if not destination:
-                continue
-            reply_to = origin_ref
-        elif default_channel:
-            destination = default_channel
-        else:
-            continue  # no owner chat known yet
+        try:
+            if not isinstance(msg, dict):
+                raise TypeError("not an object")
+            # Recipient from the structured `to` (to.in_reply_to / to.handle),
+            # with legacy fallback to top-level in_reply_to or a bare-string `to`.
+            target = reply_target(msg)
+            reply_to = None
+            if target:
+                resolved = resolve_origin(origin_map, str(target))
+                if resolved is None:
+                    frm = resolve_handle(origin_map, str(target), _is_private_chat)
+                    if frm is None:
+                        continue  # case 2: another transport — do NOT mark sent
+                    if (
+                        frm.get("role") == "owner"
+                        and not _is_private_chat(frm)
+                        and owner_channel
+                    ):
+                        # Addressed to the owner by name: never to a group.
+                        frm = {**frm, "channel": owner_channel}
+                    resolved = (frm, None)
+                from_obj, origin_ref = resolved
+                destination = (from_obj or {}).get("channel")
+                if not destination:
+                    continue
+                reply_to = origin_ref
+            elif default_channel:
+                destination = default_channel
+            else:
+                continue  # no owner chat known yet
 
-        text = _format_outbox_msg(msg)
+            text = _format_outbox_msg(msg)
+        except Exception as e:
+            # One entry that cannot be read must not hold back the others.
+            log.error(f"Skipped an unusable outbox entry: {type(e).__name__}")
+            state["sent_hashes"].append(key)
+            continue
         # Telegram max message length is 4096 chars
         if len(text) > 4000:
             text = text[:3997] + "..."
@@ -2384,8 +2454,8 @@ def send_outbox_messages(
             sent_history_batch.append(msg)
             append_chat_message(chat_history, destination, "bot", text)
 
-    # Cap hash list to last 1000 to prevent unbounded growth
-    state["sent_hashes"] = state["sent_hashes"][-1000:]
+    # Bounded, but never forgets an entry that is still in the outbox.
+    state["sent_hashes"] = trim_sent_keys(state["sent_hashes"], outbox)
 
     # Batch-write all sent messages to outbox history in one operation
     if sent_history_batch:
@@ -2396,11 +2466,18 @@ def send_outbox_messages(
         log.info(f"Forwarded {sent_count} outbox message(s) to Telegram.")
 
 
+def _is_private_chat(from_obj: dict) -> bool:
+    """True if a recorded sender wrote in a private chat (chat id = user id)."""
+    channel = str((from_obj or {}).get("channel") or "")
+    return bool(channel) and channel == str((from_obj or {}).get("user_id") or "")
+
+
 def _format_outbox_msg(msg: dict) -> str:
     """Convert an outbox dict to a readable Telegram message."""
     msg_type = msg.get("type", "")
-    subject = msg.get("subject", "")
-    content = msg.get("content", "")
+    msg_type = msg_type if isinstance(msg_type, str) else ""
+    subject = outbox_text(msg.get("subject"))
+    content = outbox_text(msg.get("content"))
 
     lines = []
 
