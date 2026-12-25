@@ -716,3 +716,20 @@ def test_sweep_error_report_has_no_text_from_the_agent(monkeypatch, patch_eaa_pa
     eaa._sweep_once()
     assert len(reports) == 1
     assert "ValueError" in reports[0] and "passwords" not in reports[0]
+
+
+@pytest.mark.parametrize("error", [BrokenPipeError, ConnectionResetError])
+def test_api_client_that_hangs_up_is_not_a_service_error(
+    api, patch_eaa_paths, monkeypatch, error
+):
+    def gone(*_args, **_kw):
+        raise error("client gone")
+
+    errors = []
+    monkeypatch.setattr(
+        patch_eaa_paths, "surface_error", lambda *a, **k: errors.append(a)
+    )
+    monkeypatch.setattr(patch_eaa_paths._Handler, "_send_json", gone)
+    with pytest.raises(Exception):
+        api("GET", "/health")
+    assert errors == []

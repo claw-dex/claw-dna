@@ -1096,6 +1096,10 @@ class _Handler(BaseHTTPRequestHandler):
             # Not a service error: the client stopped sending.
             log.warning(f"{self.command} {self.path} timed out")
             self.close_connection = True
+        except ConnectionError:
+            # Not a service error either: the client hung up before the answer.
+            log.warning(f"{self.command} from {self.client_address[0]} hung up")
+            self.close_connection = True
         except Exception as e:
             log.error(f"Error handling {self.command} {self.path}: {e}", exc_info=True)
             # The self-heal prompt includes this report: no text from the sender.

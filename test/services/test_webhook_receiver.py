@@ -554,3 +554,59 @@ def test_flood_does_not_fill_the_inbox(monkeypatch, patch_webhook_receiver_paths
     assert codes[-3:] == [429] * 3
     del inbox[1:]  # the agent finished a cycle
     assert post() == 200
+
+
+@pytest.mark.parametrize("error", [BrokenPipeError, ConnectionResetError])
+def test_client_that_hangs_up_is_not_a_service_error(
+    monkeypatch, patch_webhook_receiver_paths, error
+):
+    wr = patch_webhook_receiver_paths
+    errors = []
+    monkeypatch.setattr(wr, "surface_error", lambda *a, **kw: errors.append(a))
+    monkeypatch.setattr(wr, "write_to_inbox", lambda items, **kw: True)
+    _swap_handlers(monkeypatch, wr, [])
+    h = _make_handler(wr, body=b"hi")
+
+    def gone(*_a, **_kw):
+        raise error("client gone")
+
+    h._send_json = gone
+    h._handle_write_request()
+    assert errors == []
+    assert h.close_connection is True
+
+
+def test_aborted_connections_are_not_service_errors(
+    monkeypatch, patch_webhook_receiver_paths
+):
+    import socket
+    import struct
+    import threading
+    import time
+
+    wr = patch_webhook_receiver_paths
+    errors = []
+    monkeypatch.setattr(wr, "surface_error", lambda *a, **kw: errors.append(a))
+    monkeypatch.setattr(wr, "write_to_inbox", lambda items, **kw: True)
+    _swap_handlers(monkeypatch, wr, [])
+    monkeypatch.setattr(wr.WebhookHandler, "timeout", 2)
+    server = wr.ThreadingHTTPServer(("127.0.0.1", 0), wr.WebhookHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for request in (
+            b"POST /x HTTP/1.1\r\nContent-Length: 9\r\n\r\nhi",  # body cut short
+            b"POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi",  # answer not read
+        ):
+            for _ in range(10):
+                s = socket.create_connection(server.server_address, timeout=5)
+                s.sendall(request)
+                # Close with a reset, as a proxy does when its client goes away.
+                s.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                s.close()
+        time.sleep(0.5)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert errors == []

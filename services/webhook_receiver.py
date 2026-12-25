@@ -269,6 +269,14 @@ class WebhookHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def _drop_gone_client(self):
+        """A client that hung up before the answer was sent.
+
+        Not a service error, for the same reason as a stalled client.
+        """
+        log.warning(f"{self.command} from {self.client_address[0]} hung up")
+        self.close_connection = True
+
     def log_message(self, format, *args):
         log.debug(f"HTTP: {format % args}")
 
@@ -454,6 +462,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
         except TimeoutError:
             self._drop_stalled_client()
+        except ConnectionError:
+            self._drop_gone_client()
         except RecursionError:
             # Not a service error, for the same reason as a stalled client.
             log.warning(

@@ -413,9 +413,17 @@ def transform_inbox_entry(entry: dict) -> dict | None:
         metadata["cycle"] = str(cycle_int)
 
     # Recall shows only title and text, so the title must say who wrote it.
-    origin = " from external agent (untrusted)" if source == "external_agent" else ""
+    role = _frm.get("role") if isinstance(_frm, dict) else None
+    if source == "external_agent":
+        origin = " from external agent (untrusted)"
+    elif role == "member":
+        origin = " from chat member (not the owner)"
+    else:
+        origin = ""
+    # One line: a line break in the title could pass for a new entry.
+    summary = " ".join(content[:80].split())
     return {
-        "title": f"Inbox {msg_type}{origin}: {content[:80]}",
+        "title": f"Inbox {msg_type}{origin}: {summary}",
         "label": "inbox",
         "text": content,
         "tags": tags,
