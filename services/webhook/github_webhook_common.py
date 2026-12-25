@@ -103,8 +103,9 @@ def _read_github_entries(version: tuple) -> tuple[dict, str]:
     for entry in kp.entries:
         title = entry.title or ""
         if title.startswith(prefix) and entry.password:
-            secrets[title[len(prefix) :]] = entry.password
-        elif title == KEEPASS_AGENT_TOKEN_TITLE:
+            # Two entries with one title: the first counts, as in get_credential.
+            secrets.setdefault(title[len(prefix) :], entry.password)
+        elif title == KEEPASS_AGENT_TOKEN_TITLE and not agent_user:
             agent_user = entry.username or ""
     return secrets, agent_user
 

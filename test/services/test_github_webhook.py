@@ -181,6 +181,17 @@ def test_secret_is_read_again_after_keepass_changes(gh):
     assert _deliver(handler, body, signature=_sign(body, "new")).status == 200
 
 
+def test_first_of_two_entries_with_one_title_counts(gh):
+    kp, _ = gh.keepass._open_db()
+    for title in ("GITHUB_WEBHOOK_SECRET_acme", "GITHUB_TOKEN_1"):
+        group = kp.add_group(kp.root_group, f"copy of {title}")
+        kp.add_entry(group, title, "someone-else", "second")
+    kp.save()
+    expected = gh.keepass.get_credential("GITHUB_WEBHOOK_SECRET_acme")
+    assert gh.common.org_secret("acme") == expected == SECRET
+    assert gh.common.get_agent_github_user() == "clawbot"
+
+
 def test_ping_needs_a_signature_too(gh):
     handler = _pr_handler(gh)
     assert _deliver(handler, {"zen": "x"}, event="ping", signature=None).status == 401
