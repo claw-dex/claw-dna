@@ -4,13 +4,14 @@
 All per-event GitHub handlers live under the same URL prefix
 (``/github``) and share:
   - One HMAC secret per org, stored in KeePass under
-    ``GITHUB_WEBHOOK_SECRET_<org>``.
+    ``GITHUB_WEBHOOK_SECRET_<org>``. It is required: these URLs are public,
+    so an org without a secret gets 401 and nothing is written.
   - HMAC-SHA256 signature verification.
   - ``ping`` handling.
   - The inbox "informative event" envelope so operators always see the
     delivery even when no goal is queued.
-  - A single cached lookup of the GitHub username the agent acts as
-    (from ``GITHUB_TOKEN_1``) for SELF-origin detection.
+  - The lookup of the GitHub username the agent acts as (from
+    ``GITHUB_TOKEN_1``) for SELF-origin detection.
 
 Concrete handlers subclass :class:`GithubWebhookHandlerBase` (or
 :class:`InformativeGithubWebhookHandler` when the event only needs to
@@ -24,8 +25,11 @@ import hmac
 import json
 import logging
 import re
+import sys
 from datetime import datetime, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from urllib.parse import urlparse
 
 from shared import write_to_inbox
@@ -41,12 +45,14 @@ KEEPASS_SECRET_KEY_TEMPLATE = "GITHUB_WEBHOOK_SECRET_{org}"
 KEEPASS_AGENT_TOKEN_TITLE = "GITHUB_TOKEN_1"
 
 MAX_BODY_SIZE = 1_048_576  # 1 MB
-# Inbox body cap — full payload is logged separately to
-# webhook_receiver.log, so the inbox snippet stays scannable.
+# Inbox body cap, so the inbox snippet stays scannable.
 INBOX_BODY_MAX = 4_096
 
-# GitHub org names: alphanumeric and hyphens, must start alphanumeric.
-_ORG_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9-]*"
+# GitHub org names: alphanumeric and hyphens, must start alphanumeric, at
+# most 39 characters.
+_ORG_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+# Repository names, as GitHub allows them.
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 
 
 def compile_event_path_re(event: str) -> re.Pattern:
@@ -59,68 +65,91 @@ def compile_event_path_re(event: str) -> re.Pattern:
 # ---------------------------------------------------------------------------
 
 
-def keepass_get(title: str, log: logging.Logger | None = None) -> str | None:
-    """Return the password for a KeePass entry, or None if unavailable."""
+class SecretsUnavailable(Exception):
+    """KeePass exists but cannot be read, so no request can be checked."""
+
+
+def _keepass():
+    root = str(Path(__file__).resolve().parent.parent.parent)
+    if root not in sys.path:
+        sys.path.append(root)
+    from scripts import keepass
+
+    return keepass
+
+
+def _db_version() -> tuple | None:
+    """Changes whenever the KeePass file does; None if there is no file."""
     try:
-        from scripts.keepass import get_credential
-
-        return get_credential(title)
-    except Exception as e:
-        (log or logging.getLogger(__name__)).warning(
-            f"KeePass get({title!r}) failed: {e}"
-        )
-    return None
+        stat = _keepass().DB_PATH.stat()
+    except FileNotFoundError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
 
 
-def keepass_get_username(
-    title: str, log: logging.Logger | None = None
-) -> str | None:
-    """Return the username field of a KeePass entry, or None if unavailable."""
-    try:
-        from scripts.keepass import get_credential_entry
+@lru_cache(maxsize=1)
+def _read_github_entries(version: tuple) -> tuple[dict, str]:
+    """({org: webhook secret}, agent's GitHub username), read in one pass.
 
-        entry = get_credential_entry(title)
-        if not entry:
-            return None
-        username = entry.get("username") or ""
-        return username or None
-    except Exception as e:
-        (log or logging.getLogger(__name__)).warning(
-            f"KeePass get_credential_entry({title!r}) failed: {e}"
-        )
-    return None
+    Read again only when the file changes: callers are anonymous, and opening
+    KeePass for each of their requests would be slow.
+    """
+    kp, err = _keepass()._open_db()
+    if err:
+        raise SecretsUnavailable("cannot open KeePass")
+    prefix = KEEPASS_SECRET_KEY_TEMPLATE.format(org="")
+    secrets: dict[str, str] = {}
+    agent_user = ""
+    for entry in kp.entries:
+        title = entry.title or ""
+        if title.startswith(prefix) and entry.password:
+            secrets[title[len(prefix) :]] = entry.password
+        elif title == KEEPASS_AGENT_TOKEN_TITLE:
+            agent_user = entry.username or ""
+    return secrets, agent_user
 
 
-# Module-level cache for the agent's GitHub username. Resolved once per
-# process; operators rotating ``GITHUB_TOKEN_1`` should restart
-# webhook_receiver. ``_agent_user_loaded`` distinguishes "not yet looked
-# up" from "looked up but absent" (stored as "").
-_agent_user_loaded: bool = False
-_agent_user: str = ""
+def _github_entries() -> tuple[dict, str]:
+    version = _db_version()
+    if version is None:
+        return {}, ""
+    return _read_github_entries(version)
+
+
+def org_secret(org: str) -> str:
+    """The webhook secret of *org*, or "" if none is stored.
+
+    Raises SecretsUnavailable when that cannot be decided.
+    """
+    return _github_entries()[0].get(org, "")
 
 
 def get_agent_github_user(log: logging.Logger | None = None) -> str | None:
-    """Return the GitHub username from ``GITHUB_TOKEN_1``, cached module-wide.
+    """Return the GitHub username stored with ``GITHUB_TOKEN_1``.
 
     Handlers use this to decide whether an event is self-authored (e.g.
     review comments the agent posted) or whether a review request is
     directed at the agent's own login.
 
-    Returns ``None`` when the credential is missing or has no username;
-    callers should decide how to degrade (typically: skip SELF flagging).
-    Logs a single warning on the first lookup that fails.
+    Returns ``None`` when the credential is missing, has no username, or
+    KeePass cannot be read; callers decide how to degrade (typically: skip
+    SELF flagging).
     """
-    global _agent_user_loaded, _agent_user
-    if not _agent_user_loaded:
-        _agent_user_loaded = True
-        _agent_user = keepass_get_username(KEEPASS_AGENT_TOKEN_TITLE, log) or ""
-        if not _agent_user and log is not None:
-            log.warning(
-                f"{KEEPASS_AGENT_TOKEN_TITLE} not found in KeePass or has no "
-                "username — SELF-origin and review-target detection will be "
-                "disabled for all GitHub handlers."
-            )
-    return _agent_user or None
+    try:
+        user = _github_entries()[1]
+    except SecretsUnavailable:
+        user = ""
+    if not user and log is not None:
+        log.warning(
+            f"{KEEPASS_AGENT_TOKEN_TITLE} not found in KeePass or has no "
+            "username — SELF-origin and review-target detection is off."
+        )
+    return user or None
+
+
+def obj(value) -> dict:
+    """*value* if it is a JSON object, else an empty one."""
+    return value if isinstance(value, dict) else {}
 
 
 # ---------------------------------------------------------------------------
@@ -133,8 +162,9 @@ def verify_signature(secret: str, body: bytes, header: str | None) -> bool:
     if not header or not header.startswith("sha256="):
         return False
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    provided = header.split("=", 1)[1]
-    return hmac.compare_digest(expected, provided)
+    # Bytes: compare_digest raises on text that is not plain ASCII.
+    provided = header.split("=", 1)[1].encode("latin-1", "replace")
+    return hmac.compare_digest(expected.encode(), provided)
 
 
 # ---------------------------------------------------------------------------
@@ -157,9 +187,8 @@ def send_json(req: BaseHTTPRequestHandler, status: int, data: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def write_informative_event(
+def informative_event(
     *,
-    log: logging.Logger,
     source: str,
     org: str,
     event: str,
@@ -168,21 +197,20 @@ def write_informative_event(
     pr_number,
     payload: dict,
     note: str = "",
-) -> None:
-    """Write a normalized informative inbox item for a non-actionable event.
+) -> dict:
+    """Build the inbox item for a delivery that queues no goal.
 
-    Inbox entry format: ``type: "event"`` (never ``"goal"``), a
-    human-readable ``content`` summary, and the caller-supplied
-    ``source`` tag. The full payload is always in
-    ``webhook_receiver.log``; the inbox body is truncated at
+    ``type: "event"`` (never ``"goal"``) with ``from.transport: "webhook"``:
+    the payload quotes what people wrote on GitHub (titles, comments, branch
+    names), so the agent must read it as outside text, not as instructions.
+    The full payload is not kept; the inbox body is cut at
     :data:`INBOX_BODY_MAX`.
     """
     body_str = json.dumps(payload)
     if len(body_str) > INBOX_BODY_MAX:
         body_str = (
             body_str[:INBOX_BODY_MAX]
-            + f"\n[truncated {len(body_str) - INBOX_BODY_MAX} bytes"
-            " — full payload in webhook_receiver.log]"
+            + f"\n[truncated {len(body_str) - INBOX_BODY_MAX} bytes]"
         )
 
     pr_label = f"#{pr_number}" if pr_number is not None else "?"
@@ -196,31 +224,25 @@ def write_informative_event(
     parts.append(f"Payload: {body_str}")
 
     now = datetime.now(timezone.utc).isoformat()
-    item = {
+    return {
         "type": "event",
         "content": "\n".join(parts),
         "timestamp": now,
         "received_at": now,
-        "source": source,
+        "from": {"source": source, "transport": "webhook"},
         "org": org,
         "priority": 3,
     }
-
-    if write_to_inbox([item]):
-        log.info(
-            f"Org {org}: wrote informative event {event!r}/{action!r} "
-            f"for {repo_label}{pr_label}" + (f" — {note}" if note else "")
-        )
-    else:
-        log.error(
-            f"Org {org}: failed to write informative event "
-            f"{event!r}/{action!r} for {repo_label}{pr_label}"
-        )
 
 
 # ---------------------------------------------------------------------------
 # Base class — all GitHub webhook sub-handlers
 # ---------------------------------------------------------------------------
+
+# What happened to a delivery after it passed the signature check.
+WRITTEN = "ok"
+INBOX_FULL = "full"
+WRITE_FAILED = "failed"
 
 
 class GithubWebhookHandlerBase:
@@ -228,8 +250,8 @@ class GithubWebhookHandlerBase:
 
     Subclasses declare :attr:`EVENT_NAME` (matches ``X-GitHub-Event`` and
     the URL segment under ``/github/<org>/<event>``) and :attr:`SOURCE`
-    (inbox ``source`` tag), and implement :meth:`_process_event` to act
-    on validated payloads.
+    (the inbox item's ``from.source``), and implement :meth:`_process_event`
+    to act on validated payloads.
 
     The default :meth:`_extract_summary` pulls ``repository.name`` and
     ``pull_request.number`` out of the payload for the inbox summary
@@ -240,25 +262,22 @@ class GithubWebhookHandlerBase:
 
     #: GitHub event name; also the last URL segment.
     EVENT_NAME: str = ""
-    #: Value used as the inbox item's ``source`` field.
+    #: Value used as the inbox item's ``from.source``.
     SOURCE: str = ""
 
-    def __init__(self) -> None:
+    def __init__(self, has_room=None) -> None:
+        """*has_room(item)* says whether one more waiting webhook event still
+        fits in the agent's next prompt (webhook_receiver's limit)."""
         if not self.EVENT_NAME or not self.SOURCE:
-            raise ValueError(
-                f"{type(self).__name__} must define EVENT_NAME and SOURCE"
-            )
-        self._secrets: dict[str, str | None] = {}
+            raise ValueError(f"{type(self).__name__} must define EVENT_NAME and SOURCE")
+        self._has_room = has_room
         self._warned_no_secret: set[str] = set()
         self._path_re = compile_event_path_re(self.EVENT_NAME)
-        self.log = logging.getLogger(
-            f"webhook_receiver.github_{self.EVENT_NAME}"
-        )
+        self.log = logging.getLogger(f"webhook_receiver.github_{self.EVENT_NAME}")
 
     # -- Lifecycle ------------------------------------------------------
 
     def start(self) -> None:
-        self.log.info(f"Starting GitHub {self.EVENT_NAME} handler...")
         self.log.info(
             f"GitHub {self.EVENT_NAME} handler ready — "
             f"path pattern: /webhook/github/<org>/{self.EVENT_NAME}"
@@ -272,25 +291,6 @@ class GithubWebhookHandlerBase:
     def matches(self, path: str) -> bool:
         """Return True iff ``path`` targets this handler's event URL."""
         return self._path_re.match(path) is not None
-
-    # -- Secret management ---------------------------------------------
-
-    def _load_secret(self, org: str) -> str | None:
-        key = KEEPASS_SECRET_KEY_TEMPLATE.format(org=org)
-        secret = keepass_get(key, self.log)
-        self._secrets[org] = secret
-        return secret
-
-    def _get_secret(self, org: str) -> str | None:
-        if org not in self._secrets:
-            self._load_secret(org)
-            if not self._secrets.get(org) and org not in self._warned_no_secret:
-                self.log.warning(
-                    f"Org {org}: GITHUB_WEBHOOK_SECRET_{org} not found in "
-                    "KeePass — signature verification DISABLED for this org."
-                )
-                self._warned_no_secret.add(org)
-        return self._secrets.get(org)
 
     # -- Request handling -----------------------------------------------
 
@@ -318,20 +318,37 @@ class GithubWebhookHandlerBase:
             content_length = 0
         body = (
             req.rfile.read(min(content_length, MAX_BODY_SIZE))
-            if content_length
+            if content_length > 0
             else b""
         )
 
-        secret = self._get_secret(url_org)
-        if secret:
-            sig = req.headers.get("X-Hub-Signature-256")
-            if not verify_signature(secret, body, sig):
+        # Anyone can reach this URL, and a review goal is trusted by the agent:
+        # nothing is accepted without a valid signature.
+        try:
+            secret = org_secret(url_org)
+        except SecretsUnavailable:
+            self.log.error(f"Org {url_org}: cannot read KeePass, delivery refused")
+            send_json(req, 503, {"status": "error", "detail": "try again later"})
+            return
+        if not secret:
+            if (
+                url_org not in self._warned_no_secret
+                and len(self._warned_no_secret) < 50
+            ):
+                self._warned_no_secret.add(url_org)
                 self.log.warning(
-                    f"Org {url_org}: rejected webhook — "
-                    "invalid or missing X-Hub-Signature-256"
+                    f"Org {url_org}: no GITHUB_WEBHOOK_SECRET_{url_org} in "
+                    "KeePass — deliveries for this org are refused."
                 )
-                send_json(req, 401, {"status": "unauthorized"})
-                return
+            send_json(req, 401, {"status": "unauthorized"})
+            return
+        if not verify_signature(secret, body, req.headers.get("X-Hub-Signature-256")):
+            self.log.warning(
+                f"Org {url_org}: rejected webhook — "
+                "invalid or missing X-Hub-Signature-256"
+            )
+            send_json(req, 401, {"status": "unauthorized"})
+            return
 
         event = req.headers.get("X-GitHub-Event", "")
         if event == "ping":
@@ -340,25 +357,37 @@ class GithubWebhookHandlerBase:
 
         try:
             payload = json.loads(body) if body else {}
-        except (ValueError, json.JSONDecodeError) as e:
-            self.log.warning(f"Org {url_org}: invalid JSON body — {e}")
+        except (ValueError, RecursionError) as e:
+            self.log.warning(f"Org {url_org}: invalid JSON body — {type(e).__name__}")
+            send_json(req, 400, {"status": "error", "detail": "invalid json"})
+            return
+        if not isinstance(payload, dict):
             send_json(req, 400, {"status": "error", "detail": "invalid json"})
             return
 
-        # Ack quickly — GitHub retries on non-2xx.
-        send_json(req, 200, {"status": "ok"})
-
         try:
-            self._process_event(url_org, event, payload)
+            result = self._process_event(url_org, event, payload)
         except Exception:
-            # Already acked; logging here prevents webhook_receiver's
-            # outer handler from trying to send a second response.
+            # A payload shape this handler did not expect: GitHub sees the
+            # failure and the log has the details. Not a service error.
             self.log.exception(f"Org {url_org}: _process_event failed")
+            result = WRITE_FAILED
+
+        if result == INBOX_FULL:
+            # GitHub records the failed delivery; it can be sent again later.
+            send_json(req, 429, {"status": "error", "detail": "try again later"})
+        elif result == WRITE_FAILED:
+            send_json(req, 500, {"status": "error"})
+        else:
+            send_json(req, 200, {"status": "ok"})
 
     # -- Subclass hooks -------------------------------------------------
 
-    def _process_event(self, url_org: str, event: str, payload: dict) -> None:
-        """Handle a validated, non-ping delivery. Subclasses must implement."""
+    def _process_event(self, url_org: str, event: str, payload: dict) -> str | None:
+        """Handle a validated, non-ping delivery. Subclasses must implement.
+
+        Returns WRITTEN, INBOX_FULL or WRITE_FAILED (None: nothing to write).
+        """
         raise NotImplementedError
 
     def _extract_summary(self, payload: dict) -> tuple[str, object]:
@@ -368,8 +397,8 @@ class GithubWebhookHandlerBase:
         Subclasses handling non-PR events (e.g. ``push``, ``check_run``)
         should override to surface the most relevant identifier.
         """
-        pr = payload.get("pull_request") or {}
-        repo = payload.get("repository") or {}
+        pr = obj(payload.get("pull_request"))
+        repo = obj(payload.get("repository"))
         return (repo.get("name") or "", pr.get("number"))
 
     # -- Inbox helper ---------------------------------------------------
@@ -381,10 +410,9 @@ class GithubWebhookHandlerBase:
         action: str,
         payload: dict,
         note: str = "",
-    ) -> None:
+    ) -> str:
         repo_name, pr_number = self._extract_summary(payload)
-        write_informative_event(
-            log=self.log,
+        item = informative_event(
             source=self.SOURCE,
             org=url_org,
             event=event or self.EVENT_NAME,
@@ -394,6 +422,16 @@ class GithubWebhookHandlerBase:
             payload=payload,
             note=note,
         )
+        what = f"event {event!r}/{action!r}" + (f" — {note}" if note else "")
+        if self._has_room is not None and not self._has_room(item):
+            self.log.warning(f"Org {url_org}: too many waiting events, refused {what}")
+            return INBOX_FULL
+        # Two deliveries with the same text are still two events.
+        if write_to_inbox([item], dedup=False):
+            self.log.info(f"Org {url_org}: wrote informative {what}")
+            return WRITTEN
+        self.log.error(f"Org {url_org}: failed to write informative {what}")
+        return WRITE_FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -404,25 +442,16 @@ class GithubWebhookHandlerBase:
 class InformativeGithubWebhookHandler(GithubWebhookHandlerBase):
     """Base class for per-event handlers that only produce inbox events.
 
-    Every non-ping delivery is acknowledged with 200 and written to the
-    inbox as ``type: "event"``; these handlers never queue goals.
+    Every signed non-ping delivery is written to the inbox as
+    ``type: "event"``; these handlers never queue goals.
     Subclasses may override :meth:`_note_for` to inject a one-line
     event-specific summary into the inbox entry.
     """
 
-    def start(self) -> None:
-        self.log.info(
-            f"Starting GitHub {self.EVENT_NAME} handler (informative-only)..."
-        )
-        self.log.info(
-            f"GitHub {self.EVENT_NAME} handler ready — "
-            f"path pattern: /webhook/github/<org>/{self.EVENT_NAME}"
-        )
-
-    def _process_event(self, url_org: str, event: str, payload: dict) -> None:
+    def _process_event(self, url_org: str, event: str, payload: dict) -> str | None:
         action = str(payload.get("action") or "")
-        repo = payload.get("repository") or {}
-        payload_org = (repo.get("owner") or {}).get("login") or ""
+        repo = obj(payload.get("repository"))
+        payload_org = str(obj(repo.get("owner")).get("login") or "")
 
         notes: list[str] = []
         if event and event != self.EVENT_NAME:
@@ -432,15 +461,14 @@ class InformativeGithubWebhookHandler(GithubWebhookHandlerBase):
             )
         if payload_org and payload_org.lower() != url_org.lower():
             notes.append(
-                f"payload org {payload_org!r} does not match URL org "
-                f"{url_org!r}"
+                f"payload org {payload_org!r} does not match URL org {url_org!r}"
             )
 
         summary = self._note_for(payload)
         if summary:
             notes.append(summary)
 
-        self._write_informative_event(
+        return self._write_informative_event(
             url_org,
             event or self.EVENT_NAME,
             action,

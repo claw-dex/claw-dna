@@ -1,5 +1,5 @@
 """
-claw-dex/claw-dna - v2/base - Portal entry point (FastHTML).
+claw-dex/claw-dna - v2/codasst - Portal entry point (FastHTML).
 
 Run by bootstrap.sh:
     uv run uvicorn server:asgi --host 127.0.0.1 --port 8081 --reload --reload-dir /agent/app

@@ -32,7 +32,7 @@ fail()    { echo -e "  ${RED}✘${NC} $1"; }
 info()    { echo -e "  ${DIM}→${NC} $1"; }
 warn()    { echo -e "  ${YELLOW}⚠${NC} $1"; }
 
-DNA_LABEL="claw-dex/claw-dna - v2/base - 2.0.0"
+DNA_LABEL="claw-dex/claw-dna - v2/codasst - 2.0.0"
 
 # The frame widens when DNA_LABEL is longer than the logo.
 banner() {

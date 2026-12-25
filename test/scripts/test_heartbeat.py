@@ -164,6 +164,13 @@ def test_outside_messages_get_their_own_section(tmp_path):
             message("agent", "agent_info", source="external_agent"),
             message("chat", source="telegram", transport="polling_script"),
             message("todo", "goal", source="portal"),
+            message("review", "goal", source="github_pull_request_webhook"),
+            message(
+                "gh-event",
+                "event",
+                source="github_pull_request_webhook",
+                transport="webhook",
+            ),
             {"id": "old", "type": "event", "source": "webhook"},
             {"id": "text-from", "type": "message", "from": "someone"},
         ],
@@ -172,9 +179,15 @@ def test_outside_messages_get_their_own_section(tmp_path):
     def ids(tag):
         return [m["id"] for m in _tag(prompt, tag)]
 
-    assert ids("untrusted_messages") == ["hook", "hook-goal", "agent", "old"]
+    assert ids("untrusted_messages") == [
+        "hook",
+        "hook-goal",
+        "agent",
+        "gh-event",
+        "old",
+    ]
     assert ids("your_inbox_messages") == ["chat", "text-from"]
-    assert ids("new_goals_to_start") == ["todo"]
+    assert ids("new_goals_to_start") == ["todo", "review"]
 
 
 def test_message_text_cannot_close_its_section(tmp_path):

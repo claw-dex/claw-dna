@@ -19,6 +19,7 @@ done by the review-comment handler.
 from webhook.github_webhook_common import (
     InformativeGithubWebhookHandler,
     get_agent_github_user,
+    obj,
 )
 
 
@@ -27,9 +28,9 @@ class GithubPullRequestReviewThreadHandler(InformativeGithubWebhookHandler):
     SOURCE = "github_pull_request_review_thread_webhook"
 
     def _note_for(self, payload: dict) -> str:
-        sender = (payload.get("sender") or {}).get("login") or "?"
-        thread = payload.get("thread") or {}
-        comments = thread.get("comments") or []
+        sender = obj(payload.get("sender")).get("login") or "?"
+        comments = obj(payload.get("thread")).get("comments")
+        comments = comments if isinstance(comments, list) else []
 
         agent_user = get_agent_github_user(self.log)
         self_flag = ""

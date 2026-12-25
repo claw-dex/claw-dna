@@ -37,23 +37,33 @@ Schema — keyed by org name (string):
 State is re-read on every request, so org config can be tuned without
 restarting webhook_receiver.
 
-HMAC-SHA256 signature verification is enabled per org when the KeePass
-credential GITHUB_WEBHOOK_SECRET_<org> is present. If absent, requests
-for that org are accepted unverified. Orgs listed in the state file get
-a warning at startup; orgs not in the state file get a one-time warning
-on their first delivery.
+Every delivery must carry a valid HMAC-SHA256 signature made with the KeePass
+credential GITHUB_WEBHOOK_SECRET_<org>. An org without that credential is
+refused (401): the URL is public and a review goal is trusted by the agent.
+
+A review goal names the pull request by a URL built from the checked org,
+repository name and number, never by text taken from the payload. What people
+wrote on GitHub reaches the agent only inside informative events, which are
+marked as outside text (``from.transport: "webhook"``).
 """
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from shared import read_json_file, write_to_inbox
 from webhook.github_webhook_common import (
-    GithubWebhookHandlerBase,
     KEEPASS_AGENT_TOKEN_TITLE,
+    REPO_NAME_RE,
+    WRITE_FAILED,
+    WRITTEN,
+    GithubWebhookHandlerBase,
+    SecretsUnavailable,
     get_agent_github_user,
+    obj,
+    org_secret,
 )
 
 # --- Paths ---
@@ -65,6 +75,31 @@ STATE_FILE = BASE / "memory" / "github_pull_request_handler_state.json"
 # gated further: the requested reviewer must be the GitHub user this agent
 # acts as (see KEEPASS_AGENT_TOKEN_TITLE).
 REVIEWABLE_ACTIONS = {"opened", "reopened", "ready_for_review", "review_requested"}
+
+
+_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def _pull_request_url(html_url, org: str, repo_name: str, number) -> str:
+    """The pull request's web address, or "" if the payload is not usable.
+
+    Built from the checked parts. Only the host is taken from the payload
+    (github.com, or a GitHub Enterprise host), and only when the rest of
+    ``html_url`` is exactly this org, repository and number. So the result
+    holds no text of the sender's choosing.
+    """
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        return ""
+    if not REPO_NAME_RE.fullmatch(repo_name) or not isinstance(html_url, str):
+        return ""
+    prefix, tail = "https://", f"/{org}/{repo_name}/pull/{number}"
+    # GitHub names ignore case; the URL may spell the org another way.
+    if not (html_url.startswith(prefix) and html_url.lower().endswith(tail.lower())):
+        return ""
+    host = html_url[len(prefix) : -len(tail)]
+    if not _HOST_RE.fullmatch(host):
+        return ""
+    return html_url
 
 
 # ---------------------------------------------------------------------------
@@ -133,17 +168,18 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
         orgs = list_configured_orgs()
         if orgs:
             for org in orgs:
-                self._load_secret(org)
+                try:
+                    has_secret = bool(org_secret(org))
+                except SecretsUnavailable:
+                    has_secret = False
                 secret_status = (
-                    "signature verification enabled"
-                    if self._secrets.get(org)
-                    else "NO secret — verification DISABLED"
+                    "webhook secret found"
+                    if has_secret
+                    else "NO secret — deliveries are REFUSED"
                 )
                 state = load_org_state(org, self.log) or {}
                 guideline = state.get("guideline_prompt_path") or "<no guideline>"
-                self.log.info(
-                    f"  Org {org}: guideline={guideline}, {secret_status}"
-                )
+                self.log.info(f"  Org {org}: guideline={guideline}, {secret_status}")
         else:
             self.log.warning(
                 f"No orgs configured in {STATE_FILE.name}. "
@@ -160,24 +196,26 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
     # Event processing
     # ------------------------------------------------------------------
 
-    def _process_event(self, url_org: str, event: str, payload: dict) -> None:
+    def _process_event(self, url_org: str, event: str, payload: dict) -> str | None:
         action = str(payload.get("action") or "")
-        pr = payload.get("pull_request") or {}
-        repo = payload.get("repository") or {}
-        payload_org = (repo.get("owner") or {}).get("login") or ""
-        repo_name = repo.get("name") or ""
+        pr = obj(payload.get("pull_request"))
+        repo = obj(payload.get("repository"))
+        payload_org = str(obj(repo.get("owner")).get("login") or "")
+        repo_name = str(repo.get("name") or "")
         pr_number = pr.get("number")
-        pr_url = pr.get("html_url") or ""
+        pr_url = _pull_request_url(pr.get("html_url"), url_org, repo_name, pr_number)
         is_draft = bool(pr.get("draft"))
 
         # Non-PR events reaching this URL are a GitHub-side misconfiguration;
         # still record them so operators see the mismatch.
         if event and event != self.EVENT_NAME:
-            self._informative(
-                url_org, event, action, payload,
+            return self._informative(
+                url_org,
+                event,
+                action,
+                payload,
                 note=f"X-GitHub-Event {event!r} does not match handler event {self.EVENT_NAME!r}",
             )
-            return
 
         # URL/payload org consistency — reject cross-tenant webhook misrouting.
         if payload_org and payload_org.lower() != url_org.lower():
@@ -185,19 +223,23 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
                 f"Org {url_org}: payload org {payload_org!r} does not match URL "
                 "— writing informative"
             )
-            self._informative(
-                url_org, event, action, payload,
+            return self._informative(
+                url_org,
+                event,
+                action,
+                payload,
                 note=f"payload org {payload_org!r} does not match URL org {url_org!r}",
             )
-            return
 
         if action not in REVIEWABLE_ACTIONS:
-            self._informative(
-                url_org, event, action, payload,
+            return self._informative(
+                url_org,
+                event,
+                action,
+                payload,
                 note=f"action {action!r} not in REVIEWABLE_ACTIONS",
                 log_detail=f"ignoring PR action {action!r} for {repo_name}#{pr_number}",
             )
-            return
 
         # review_requested is only actionable when the GitHub user this
         # agent acts as is among the requested reviewers — otherwise the
@@ -207,26 +249,30 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
             agent_user = get_agent_github_user(self.log)
             reviewers = pr.get("requested_reviewers") or []
             reviewer_logins = [
-                (r.get("login") or "")
-                for r in reviewers
+                str(r.get("login") or "")
+                for r in (reviewers if isinstance(reviewers, list) else [])
                 if isinstance(r, dict)
             ]
             if not agent_user:
-                self._informative(
-                    url_org, event, action, payload,
+                return self._informative(
+                    url_org,
+                    event,
+                    action,
+                    payload,
                     note=(
                         f"review_requested but {KEEPASS_AGENT_TOKEN_TITLE} "
                         "username is unavailable — cannot determine if this "
                         "agent is the intended reviewer"
                     ),
                 )
-                return
             if not any(
-                login.lower() == agent_user.lower()
-                for login in reviewer_logins
+                login.lower() == agent_user.lower() for login in reviewer_logins
             ):
-                self._informative(
-                    url_org, event, action, payload,
+                return self._informative(
+                    url_org,
+                    event,
+                    action,
+                    payload,
                     note=(
                         f"review_requested for reviewers {reviewer_logins!r}; "
                         f"agent user {agent_user!r} is not among them"
@@ -237,52 +283,56 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
                         f"{agent_user!r}"
                     ),
                 )
-                return
 
         if is_draft and action != "ready_for_review":
-            self._informative(
-                url_org, event, action, payload,
+            return self._informative(
+                url_org,
+                event,
+                action,
+                payload,
                 note="draft PR (skipped until ready_for_review)",
                 log_detail=f"skipping draft PR {repo_name}#{pr_number}",
             )
-            return
 
-        if not pr_url or pr_number is None:
-            self._informative(
-                url_org, event, action, payload,
-                note=f"payload missing required fields (url={pr_url!r}, number={pr_number!r})",
-                log_detail=(
-                    f"PR payload missing required fields "
-                    f"(url={pr_url!r}, number={pr_number!r})"
-                ),
+        if not pr_url:
+            return self._informative(
+                url_org,
+                event,
+                action,
+                payload,
+                note="payload has no usable pull request URL, repository or number",
+                log_detail="PR payload has no usable URL, repository or number",
                 log_level="warning",
             )
-            return
 
         state = load_org_state(url_org, self.log)
         if not state:
-            self._informative(
-                url_org, event, action, payload,
+            return self._informative(
+                url_org,
+                event,
+                action,
+                payload,
                 note=f"org {url_org!r} not configured in {STATE_FILE.name}",
                 log_detail=(
                     f"no entry in {STATE_FILE.name} for {repo_name}#{pr_number}"
                 ),
             )
-            return
 
         guideline_path = state.get("guideline_prompt_path")
         if not guideline_path:
-            self._informative(
-                url_org, event, action, payload,
+            return self._informative(
+                url_org,
+                event,
+                action,
+                payload,
                 note=f"org {url_org!r} has no guideline_prompt_path configured",
                 log_detail=(
                     f"no guideline_prompt_path configured for "
                     f"{repo_name}#{pr_number}"
                 ),
             )
-            return
 
-        self._queue_review_goal(
+        return self._queue_review_goal(
             url_org, action, repo_name, pr_number, pr_url, guideline_path
         )
 
@@ -300,7 +350,7 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
         note: str,
         log_detail: str | None = None,
         log_level: str = "info",
-    ) -> None:
+    ) -> str:
         """Log + write one informative inbox entry.
 
         ``log_detail`` is an optional human-readable sentence for the
@@ -309,7 +359,7 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
         """
         log_msg = f"Org {url_org}: " + (log_detail or note) + " — writing informative"
         getattr(self.log, log_level)(log_msg)
-        self._write_informative_event(url_org, event, action, payload, note=note)
+        return self._write_informative_event(url_org, event, action, payload, note=note)
 
     def _queue_review_goal(
         self,
@@ -319,7 +369,10 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
         pr_number,
         pr_url: str,
         guideline_path: str,
-    ) -> None:
+    ) -> str:
+        # Every part of this text is checked or comes from the owner's own
+        # configuration: the agent reads a goal from this source as trusted.
+        guideline_path = " ".join(guideline_path.split())
         content = (
             f"Run the /review-ghpr skill on {pr_url}. "
             f"Use the code review guideline at {guideline_path}. "
@@ -332,7 +385,9 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
             "content": content,
             "timestamp": now,
             "received_at": now,
-            "source": self.SOURCE,
+            # No "webhook" transport: the signature was checked and the text
+            # above holds nothing an outsider wrote (see the constitution).
+            "from": {"source": self.SOURCE},
             "org": url_org,
             "priority": 3,
         }
@@ -341,8 +396,8 @@ class GithubPullRequestHandler(GithubWebhookHandlerBase):
                 f"Org {url_org}: queued review goal for "
                 f"{repo_name}#{pr_number} ({action})"
             )
-        else:
-            self.log.error(
-                f"Org {url_org}: failed to queue review goal for "
-                f"{repo_name}#{pr_number}"
-            )
+            return WRITTEN
+        self.log.error(
+            f"Org {url_org}: failed to queue review goal for {repo_name}#{pr_number}"
+        )
+        return WRITE_FAILED

@@ -19,6 +19,7 @@ agent has no reason to react to its own review output.
 from webhook.github_webhook_common import (
     InformativeGithubWebhookHandler,
     get_agent_github_user,
+    obj,
 )
 
 
@@ -26,21 +27,20 @@ class GithubPullRequestReviewCommentHandler(InformativeGithubWebhookHandler):
     EVENT_NAME = "pull_request_review_comment"
     SOURCE = "github_pull_request_review_comment_webhook"
 
-    def _process_event(self, url_org: str, event: str, payload: dict) -> None:
-        comment = payload.get("comment") or {}
-        user = (comment.get("user") or {}).get("login") or ""
+    def _process_event(self, url_org: str, event: str, payload: dict) -> str | None:
+        comment = obj(payload.get("comment"))
+        user = str(obj(comment.get("user")).get("login") or "")
         agent_user = get_agent_github_user(self.log)
         if agent_user and user and user.lower() == agent_user.lower():
             self.log.info(
-                f"Org {url_org}: suppressing self-authored review comment "
-                f"by {user}"
+                f"Org {url_org}: suppressing self-authored review comment " f"by {user}"
             )
-            return
-        super()._process_event(url_org, event, payload)
+            return None
+        return super()._process_event(url_org, event, payload)
 
     def _note_for(self, payload: dict) -> str:
-        comment = payload.get("comment") or {}
-        user = (comment.get("user") or {}).get("login") or "?"
+        comment = obj(payload.get("comment"))
+        user = obj(comment.get("user")).get("login") or "?"
         path = comment.get("path") or "?"
         # `line` is null for resolved/outdated comments; fall back to
         # original_line so the summary is never just "?".

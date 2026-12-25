@@ -154,10 +154,16 @@ def _setup_logging():
 # paths fall through to the default inbox-writing behavior.
 # Add new handlers as a one-line import + append.
 
+
+def _room_for(item: dict) -> bool:
+    """Whether one more waiting event fits (the limit is defined below)."""
+    return _inbox_has_room(item)
+
+
 HANDLERS: list = [
-    GithubPullRequestHandler(),
-    GithubPullRequestReviewCommentHandler(),
-    GithubPullRequestReviewThreadHandler(),
+    GithubPullRequestHandler(has_room=_room_for),
+    GithubPullRequestReviewCommentHandler(has_room=_room_for),
+    GithubPullRequestReviewThreadHandler(has_room=_room_for),
 ]
 # Requests run in threads, but sub-handlers run one at a time so they may keep
 # plain in-memory state.
@@ -342,6 +348,9 @@ class WebhookHandler(BaseHTTPRequestHandler):
         try:
             with _HANDLER_LOCK:
                 handler.handle(self)
+        except ConnectionError:
+            # The sender hung up before the answer: anyone can do that.
+            self._drop_gone_client()
         except Exception as e:
             log.error(
                 f"Sub-handler {type(handler).__name__} failed on "
