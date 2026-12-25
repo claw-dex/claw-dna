@@ -127,7 +127,15 @@ SWEEP_SECONDS = 10
 # Filenames may only contain these chars; rejects path separators, control
 # bytes, and ".." traversal attempts. The external agent should send a clean
 # basename (e.g. "report.pdf"), not a path.
-_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+# 200 characters at most: a timestamp is added in front, and file systems stop
+# at 255.
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+# Limits for what an agent may store about itself in agents.json: every
+# request reads that file, and deep nesting makes it many times larger on disk.
+MAX_RESPONSIBILITIES_CHARS = 5_000
+MAX_CAPABILITIES = 100
+MAX_CAPABILITIES_CHARS = 50_000
+MAX_CAPABILITIES_DEPTH = 6
 # A read inbox message stays in the live inbox for this long after the
 # external agent acknowledges it (so the agent has a window to re-fetch the
 # content if it crashed mid-processing) before it is archived.
@@ -179,7 +187,7 @@ POST /write-outbox
           "appended" (int)}
 
 POST /upload
-  headers: X-Filename: <basename matching [A-Za-z0-9][A-Za-z0-9._-]{0,254}>
+  headers: X-Filename: <basename matching [A-Za-z0-9][A-Za-z0-9._-]{0,199}>
   body: raw bytes, max 25 MB
   -> 200 {"status":"ok",
           "path",
@@ -405,6 +413,14 @@ def _unread_ids(name: str) -> list[str]:
     ]
 
 
+def _depth(value, limit: int) -> int:
+    """Nesting depth of *value*, counted no further than *limit* + 1."""
+    if limit < 0 or not isinstance(value, (dict, list)):
+        return 0
+    children = value.values() if isinstance(value, dict) else value
+    return 1 + max((_depth(c, limit - 1) for c in children), default=0)
+
+
 _ALLOWED_UPDATE_FIELDS = ("status", "capabilities", "responsibilities")
 _ALLOWED_STATUS_VALUES = ("online", "offline", "deactivated")
 
@@ -428,11 +444,24 @@ def _validate_update(patch: dict) -> dict:
         r = patch["responsibilities"]
         if not isinstance(r, str):
             raise ValueError("responsibilities must be a string")
+        if len(r) > MAX_RESPONSIBILITIES_CHARS:
+            raise ValueError(
+                f"responsibilities too long (max {MAX_RESPONSIBILITIES_CHARS} chars)"
+            )
         cleaned["responsibilities"] = r
     if "capabilities" in patch:
         c = patch["capabilities"]
         if not isinstance(c, list) or not all(isinstance(x, dict) for x in c):
             raise ValueError("capabilities must be a list of objects")
+        if (
+            len(c) > MAX_CAPABILITIES
+            or _depth(c, MAX_CAPABILITIES_DEPTH) > MAX_CAPABILITIES_DEPTH
+            or len(json.dumps(c)) > MAX_CAPABILITIES_CHARS
+        ):
+            raise ValueError(
+                f"capabilities too large (max {MAX_CAPABILITIES} entries, "
+                f"{MAX_CAPABILITIES_CHARS} chars, {MAX_CAPABILITIES_DEPTH} levels)"
+            )
         cleaned["capabilities"] = c
     return cleaned
 
@@ -483,7 +512,7 @@ def _save_upload(agent_name: str, filename: str, body: bytes) -> Path:
         raise ValueError("filename must be a basename, not a path")
     if not _SAFE_FILENAME_RE.match(filename):
         raise ValueError(
-            "filename must match [A-Za-z0-9][A-Za-z0-9._-]{0,254} "
+            "filename must match [A-Za-z0-9][A-Za-z0-9._-]{0,199} "
             "(start with alphanumeric, then alphanumeric/dot/underscore/hyphen)"
         )
 
@@ -892,7 +921,18 @@ class _Handler(BaseHTTPRequestHandler):
         text = raw.decode("utf-8", errors="replace")
         if not text.strip():
             return None
-        return json.loads(text)
+        try:
+            payload = json.loads(text)
+            # Text that cannot be written as UTF-8 (a lone surrogate) would
+            # break every page and script that shows it later.
+            json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except json.JSONDecodeError:
+            raise
+        except (RecursionError, ValueError):
+            # Nested too deep, a number too long, or unusable text: the
+            # sender's mistake, not a service error.
+            raise json.JSONDecodeError("unusable JSON body", "", 0) from None
+        return payload
 
     def _read_raw_body(self, max_size: int) -> bytes | None:
         """Read the raw request body up to *max_size* bytes (no JSON parse)."""

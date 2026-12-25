@@ -733,3 +733,77 @@ def test_api_client_that_hangs_up_is_not_a_service_error(
     with pytest.raises(Exception):
         api("GET", "/health")
     assert errors == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[" * 2500 + b"]" * 2500,
+        b'{"a":' * 990 + b"1" + b"}" * 990,
+        b'{"a": ' + b"9" * 5000 + b"}",
+        b'{"type":"info","subject":"x","content":"a\\ud800"}',
+    ],
+    ids=["deep-list", "deep-object", "huge-number", "lone-surrogate"],
+)
+@pytest.mark.parametrize("path", ["/write-outbox", "/update", "/read-inbox"])
+def test_api_unusable_body_is_refused_without_a_service_error(
+    api, patch_eaa_paths, monkeypatch, body, path
+):
+    errors = []
+    monkeypatch.setattr(
+        patch_eaa_paths, "surface_error", lambda *a, **k: errors.append(a)
+    )
+    status, _ = api("POST", path, "alpha", "alpha-secret", body=body)
+    assert status == 400
+    assert errors == []
+
+
+@pytest.mark.parametrize("length", [200, 201, 240, 255])
+def test_api_upload_name_length(api, patch_eaa_paths, monkeypatch, length):
+    errors = []
+    monkeypatch.setattr(
+        patch_eaa_paths, "surface_error", lambda *a, **k: errors.append(a)
+    )
+    status, _ = api(
+        "POST",
+        "/upload",
+        "alpha",
+        "alpha-secret",
+        body=b"hello",
+        **{"X-Filename": "a" * length},
+    )
+    assert status == (200 if length <= 200 else 400)
+    assert errors == []
+
+
+def test_validate_update_limits_what_an_agent_stores(patch_eaa_paths):
+    eaa = patch_eaa_paths
+    ok = [{"id": "web", "name": "Web", "tags": ["a", "b"], "enabled": True}]
+    assert eaa._validate_update({"capabilities": ok})["capabilities"] == ok
+
+    deep = 1
+    for _ in range(50):
+        deep = [deep]
+    for bad in (
+        {"capabilities": [{"a": deep}]},
+        {"capabilities": [{}] * (eaa.MAX_CAPABILITIES + 1)},
+        {"capabilities": [{"a": "x" * eaa.MAX_CAPABILITIES_CHARS}]},
+        {"responsibilities": "x" * (eaa.MAX_RESPONSIBILITIES_CHARS + 1)},
+    ):
+        with pytest.raises(ValueError):
+            eaa._validate_update(bad)
+
+
+def test_api_deep_capabilities_do_not_grow_the_registry(api, patch_eaa_paths):
+    eaa = patch_eaa_paths
+    before = eaa.AGENTS_FILE.stat().st_size
+    body = (
+        b'{"capabilities":[{"a":'
+        + b"[" * 900
+        + b"1," * 2000
+        + b"1"
+        + b"]" * 900
+        + b"}]}"
+    )
+    assert api("POST", "/update", "alpha", "alpha-secret", body=body)[0] == 400
+    assert eaa.AGENTS_FILE.stat().st_size == before

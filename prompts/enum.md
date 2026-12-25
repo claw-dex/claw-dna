@@ -288,7 +288,7 @@ members across Slack / Telegram).
   | `channel` | delivery target (chat/DM id). **Bridge-internal — never write it.** |
   | `user_id` | platform user id (identity). **Bridge-internal — never write it.** |
   | `handle` | human-readable @display handle (also shown in the `content` prefix) |
-  | `role` | `owner` or `member` — an **identity label only** (no permission gate) |
+  | `role` | `owner` or `member` — set by the bridge; what each may ask for is in the constitution (Inbox message trust levels) |
 
   A fired scheduled task has the `role` (and `handle`) of whoever created it.
 
