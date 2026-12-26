@@ -183,7 +183,23 @@ start_portal() {
     PORTAL_FAILS=0
 }
 
+# Cron fires the heartbeat that orchestrator.sh (on the host) installs in
+# /etc/cron.d/mewclaw-heartbeat. Starting it here keeps the heartbeat alive
+# after a container restart, also when no orchestrator is running.
+CRON_WARNED=false
+start_cron() {
+    command -v cron >/dev/null 2>&1 || return 0
+    pgrep -x cron >/dev/null 2>&1 && return 0
+    if sudo -n cron 2>/dev/null; then
+        echo -e "${DIM}[$(date -Is)] Cron daemon started${NC}"
+    elif [ "$CRON_WARNED" = false ]; then
+        warn "Could not start cron — heartbeats will not run on their own"
+        CRON_WARNED=true
+    fi
+}
+
 start_services() {
+    start_cron
     # Skip Caddy if already running (e.g. started during auth-wait phase)
     if [ -n "$CADDY_PID" ] && kill -0 "$CADDY_PID" 2>/dev/null; then
         echo -e "${DIM}[$(date -Is)] Caddy already running (PID=$CADDY_PID)${NC}"
@@ -235,6 +251,7 @@ watchdog_loop() {
             warn "Portal crashed — restarting..."
             start_portal
         fi
+        start_cron
     done
 }
 
