@@ -47,6 +47,23 @@ Agent-specific instructions loaded by the AI coding agent at session start.
 
 Use the `search` skill to find file and content (text based) anywhere under `/agent/` — journals, inbox/outbox message, goals, prompts, scripts, notes, code. It runs a `ripgrep` exact-match pre-filter, then BM25S re-ranks the matches and returns relevance-scored snippets. Prefer it over ad-hoc `grep`/`rg` when you need ranked/relevant results across entire `/agent/` folder.
 
+## Heartbeat Settings
+
+Cron runs `/usr/local/bin/run_heartbeat.sh`, which calls `heartbeat.sh`. The host's `orchestrator.sh` installs and repairs both, together with `/etc/cron.d/mewclaw-heartbeat` — do not edit them. To tune your own heartbeat, edit `/agent/memory/heartbeat.json` (read before every heartbeat; wrong values are ignored):
+
+| Key | Meaning |
+|-----|---------|
+| `pause` | `true`: no heartbeat runs until it is `false` again (see below) |
+| `agent_sleep` | `true`: idle cycles between 00:00 and 08:00 (user timezone) run the dream prompt instead of evolve |
+| `max_evolve` | Consecutive evolve cycles before idle cycles are skipped (default 5) |
+| `max_dream` | Consecutive dream cycles before idle cycles are skipped (default 5) |
+| `agent_timeout` | Optional. Seconds one cycle may run (default 1800, minimum 300) |
+| `interval_seconds` | How often cron fires the heartbeat. Set by the orchestrator: changing it here does nothing |
+
+**Pausing yourself:** with `"pause": true` cron starts no more cycles, so you will not wake up to set it back. Pause only when the user asks for it or agrees, and tell them how the heartbeat resumes: they set `pause` to `false`, run `./orchestrator.sh --setup --no-pause` on the host, or start a cycle another way (for example the Telegram `/heartbeat` command) in which you set it back.
+
+Result of the last cron heartbeat: `/var/lib/mewclaw/status.json`; its output: `/var/lib/mewclaw/run-*.log`.
+
 ## Telegram Bridge
 
 A background service that bridges Telegram messages to the agent's inbox/outbox queue.
